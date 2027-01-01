@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Зарезервированный id плейлиста «Избранное».
@@ -11,13 +11,8 @@ pub const FAVORITES_ID: u64 = 0;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type")]
 pub enum TrackSource {
-    Local {
-        path: PathBuf,
-    },
-    SoundCloud {
-        sc_id: u64,
-        permalink: String,
-    },
+    Local { path: PathBuf },
+    SoundCloud { sc_id: u64, permalink: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -149,11 +144,13 @@ fn one() -> u64 {
 
 pub struct Library {
     pub tracks: Vec<Track>,
+    index: std::collections::HashMap<u64, usize>,
     pub playlists: Vec<Playlist>,
     pub next_id: u64,
     pub settings: Settings,
     pub dirty: bool,
     path: PathBuf,
+    pub read_error: Option<String>,
 }
 
 impl Library {
@@ -161,52 +158,92 @@ impl Library {
     pub fn empty(path: PathBuf) -> Library {
         Library {
             tracks: vec![],
+            index: Default::default(),
             playlists: vec![],
             next_id: 1,
             settings: Settings::default(),
             dirty: false,
+            read_error: None,
             path,
         }
     }
 
     pub fn load(path: PathBuf) -> Library {
-        let mut lib = Library {
-            tracks: vec![],
-            playlists: vec![],
-            next_id: 1,
-            settings: Settings::default(),
-            dirty: false,
-            path,
-        };
-        if let Ok(text) = fs::read_to_string(&lib.path) {
-            if let Ok(f) = serde_json::from_str::<LibraryFile>(&text) {
-                lib.tracks = f.tracks;
-                lib.playlists = f.playlists;
-                lib.next_id = f.next_id.max(1);
-                lib.settings = f.settings;
+        let mut lib = Library::empty(path);
+        let text = match fs::read_to_string(&lib.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return lib,
+            Err(e) => {
+                lib.read_error = Some(e.to_string());
+                return lib;
             }
+        };
+        let mut f = match serde_json::from_str::<LibraryFile>(&text) {
+            Ok(f) if f.version <= 1 => f,
+            _ => {
+                lib.read_error = Some("Неверный формат или версия library.json".into());
+                return lib;
+            }
+        };
+        let mut ids = std::collections::HashSet::new();
+        if f.tracks.iter().any(|t| t.id == 0 || !ids.insert(t.id)) {
+            lib.read_error = Some("Некорректные номера треков в library.json".into());
+            return lib;
         }
+        let mut playlists = std::collections::HashSet::new();
+        for p in &mut f.playlists {
+            if !playlists.insert(p.id) {
+                lib.read_error = Some("Повторяющийся номер плейлиста".into());
+                return lib;
+            }
+            let mut seen = std::collections::HashSet::new();
+            p.track_ids
+                .retain(|id| ids.contains(id) && seen.insert(*id));
+        }
+        let max_id = ids.iter().chain(&playlists).copied().max().unwrap_or(0);
+        lib.next_id = f.next_id.max(max_id.saturating_add(1));
+        lib.tracks = f.tracks;
+        lib.reindex();
+        lib.playlists = f.playlists;
+        lib.settings = f.settings;
+        lib.settings.volume = lib.settings.volume.clamp(0.0, 1.0);
+        lib.settings.speed = lib.settings.speed.clamp(0.5, 2.5);
         lib
     }
 
-    pub fn save(&mut self) {
-        let f = LibraryFile {
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if let Some(reason) = &self.read_error {
+            return Err(std::io::Error::other(reason.clone()));
+        }
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            version: u32,
+            tracks: &'a [Track],
+            playlists: &'a [Playlist],
+            next_id: u64,
+            settings: &'a Settings,
+        }
+        let data = Snapshot {
             version: 1,
-            tracks: self.tracks.clone(),
-            playlists: self.playlists.clone(),
+            tracks: &self.tracks,
+            playlists: &self.playlists,
             next_id: self.next_id,
-            settings: self.settings.clone(),
+            settings: &self.settings,
         };
         if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(&f) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.path);
-            }
+        let tmp = self.path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut file = std::io::BufWriter::new(fs::File::create(&tmp)?);
+            serde_json::to_writer(&mut file, &data)?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
         }
+        fs::rename(tmp, &self.path)?;
         self.dirty = false;
+        Ok(())
     }
 
     pub fn mark_dirty(&mut self) {
@@ -214,26 +251,42 @@ impl Library {
     }
 
     pub fn next_track_id(&mut self) -> u64 {
+        while self.next_id == u64::MAX
+            || self.track(self.next_id).is_some()
+            || self.playlist(self.next_id).is_some()
+        {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+        }
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
+    fn reindex(&mut self) {
+        self.index = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+    }
     pub fn track(&self, id: u64) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.id == id)
+        self.tracks.get(*self.index.get(&id)?)
     }
 
     pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
-        self.tracks.iter_mut().find(|t| t.id == id)
+        self.tracks.get_mut(*self.index.get(&id)?)
     }
 
     pub fn add_track(&mut self, t: Track) {
+        self.index.insert(t.id, self.tracks.len());
         self.tracks.push(t);
         self.dirty = true;
     }
 
     pub fn remove_track(&mut self, id: u64) {
         self.tracks.retain(|t| t.id != id);
+        self.reindex();
         for pl in &mut self.playlists {
             pl.track_ids.retain(|&i| i != id);
         }
@@ -249,8 +302,7 @@ impl Library {
     }
 
     pub fn add_playlist(&mut self, name: String) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_track_id();
         self.playlists.push(Playlist {
             id,
             name,
@@ -302,12 +354,6 @@ impl Library {
         self.tracks
             .iter()
             .find(|t| matches!(&t.source, TrackSource::SoundCloud { sc_id: s, .. } if *s == sc_id))
-    }
-
-    pub fn local_track(&self, path: &Path) -> Option<&Track> {
-        self.tracks
-            .iter()
-            .find(|t| matches!(&t.source, TrackSource::Local { path: p } if p == path))
     }
 }
 
@@ -373,4 +419,58 @@ pub fn url_key(url: &str) -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn file(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "purpleplay-test-{label}-{}.json",
+            std::process::id()
+        ))
+    }
+    #[test]
+    fn invalid_input_is_not_overwritten() {
+        let path = file("invalid");
+        fs::write(&path, "{broken").unwrap();
+        let mut lib = Library::load(path.clone());
+        assert!(lib.read_error.is_some());
+        lib.add_playlist("Новый".into());
+        assert!(lib.save().is_err());
+        assert!(lib.dirty);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn failed_write_stays_dirty() {
+        let path = file("blocked");
+        fs::write(&path, "file, not directory").unwrap();
+        let mut lib = Library::empty(path.join("library.json"));
+        lib.add_playlist("Первая".into());
+        assert!(lib.save().is_err());
+        assert!(lib.dirty);
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn restore_ids_settings_and_references() {
+        let path = file("legacy");
+        fs::write(&path,r#"{"version":1,"tracks":[{"id":42,"title":"Title","artist":"","duration":7,"source":{"type":"Local","path":"test.wav"}}],"playlists":[{"id":52,"name":"Mix","track_ids":[42,42,99]}],"settings":{"volume":-1,"speed":7}}"#).unwrap();
+        let mut lib = Library::load(path.clone());
+        assert_eq!(lib.playlist(52).unwrap().track_ids, vec![42]);
+        assert_eq!(lib.settings.volume, 0.);
+        assert_eq!(lib.settings.speed, 2.5);
+        assert_eq!(lib.next_track_id(), 53);
+        lib.toggle_favorite(42);
+        lib.save().unwrap();
+        assert!(!lib.dirty);
+        let mut lib = Library::load(path.clone());
+        assert!(lib.is_favorite(42));
+        lib.remove_track(42);
+        lib.save().unwrap();
+        let lib = Library::load(path.clone());
+        assert!(lib.playlists.iter().all(|p| p.track_ids.is_empty()));
+        assert!(lib.tracks.is_empty());
+        fs::remove_file(path).unwrap();
+    }
 }

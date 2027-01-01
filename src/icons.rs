@@ -44,7 +44,10 @@ pub fn skip(p: &Painter, r: Rect, c: Color32, forward: bool) {
     let _tri_h = r.height();
     let tri_w = (r.width() - bar_w - r.width() * 0.1).max(1.0);
     let (tri, bar_x) = if forward {
-        (Rect::from_min_max(r.left_top(), Pos2::new(r.left() + tri_w, r.bottom())), r.right() - bar_w)
+        (
+            Rect::from_min_max(r.left_top(), Pos2::new(r.left() + tri_w, r.bottom())),
+            r.right() - bar_w,
+        )
     } else {
         (
             Rect::from_min_max(Pos2::new(r.right() - tri_w, r.top()), r.right_bottom()),
@@ -66,81 +69,53 @@ pub fn skip(p: &Painter, r: Rect, c: Color32, forward: bool) {
     };
     p.add(Shape::convex_polygon(vec![a, b, tip], c, Stroke::NONE));
     p.add(Shape::rect_filled(
-        Rect::from_min_max(Pos2::new(bar_x, r.top() + r.height() * 0.1), Pos2::new(bar_x + bar_w, r.bottom() - r.height() * 0.1)),
+        Rect::from_min_max(
+            Pos2::new(bar_x, r.top() + r.height() * 0.1),
+            Pos2::new(bar_x + bar_w, r.bottom() - r.height() * 0.1),
+        ),
         CornerRadius::same(1),
         c,
     ));
 }
 
-fn arrow_head(p: &Painter, from: Pos2, to: Pos2, c: Color32, size: f32) {
-    let dir = (to - from).normalized();
-    let perp = Vec2::new(-dir.y, dir.x);
-    let a = to - dir * size + perp * size * 0.6;
-    let b = to - dir * size - perp * size * 0.6;
-    p.add(Shape::convex_polygon(vec![to, a, b], c, Stroke::NONE));
+fn line_icon(p: &Painter, r: Rect, c: Color32, points: &[(f32, f32)]) {
+    let pts = points
+        .iter()
+        .map(|&(x, y)| r.min + Vec2::new(x * r.width(), y * r.height()) / 24.0)
+        .collect();
+    p.add(Shape::line(pts, Stroke::new(1.7, c)));
 }
 
 pub fn shuffle(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.22);
-    let m = r.height() * 0.28;
-    let l1a = Pos2::new(r.left(), r.bottom() - m);
-    let l1b = Pos2::new(r.right() - m * 0.6, r.top() + m);
-    let l2a = Pos2::new(r.left(), r.top() + m);
-    let l2b = Pos2::new(r.right() - m * 0.6, r.bottom() - m);
-    let st = Stroke::new(1.8, c);
-    p.line_segment([l1a, l1b], st);
-    p.line_segment([l2a, l2b], st);
-    arrow_head(p, l1b, Pos2::new(r.right(), r.top()), c, r.width() * 0.3);
-    arrow_head(p, l2b, Pos2::new(r.right(), r.bottom()), c, r.width() * 0.3);
+    line_icon(p, r, c, &[(2., 5.), (6., 5.), (17., 19.), (22., 19.)]);
+    line_icon(p, r, c, &[(2., 19.), (6., 19.), (9.5, 14.5)]);
+    line_icon(p, r, c, &[(14., 9.), (17., 5.), (22., 5.)]);
+    for y in [5., 19.] {
+        line_icon(p, r, c, &[(18.5, y - 3.5), (22., y), (18.5, y + 3.5)]);
+    }
 }
 
 pub fn repeat(p: &Painter, r: Rect, c: Color32, one: bool) {
-    // Классический значок повтора: скруглённый «прямоугольник»-цикл
-    // со стрелками по направлению движения (верхняя — вправо у правого
-    // края, нижняя — влево у левого края). Repeat-one — с цифрой «1».
-    let rr = shrink(r, r.width() * 0.18);
-    let st = Stroke::new(1.8, c);
-    p.rect_stroke(
-        rr,
-        CornerRadius::same((rr.height() * 0.24) as u8),
-        st,
-        eframe::egui::StrokeKind::Middle,
+    line_icon(
+        p,
+        r,
+        c,
+        &[(3., 11.), (3., 8.), (4., 6.), (6., 5.), (18., 5.)],
     );
-    // стрелка на верхней грани, у правого конца — вправо
-    let ay = rr.top();
-    let ax = rr.right() - rr.width() * 0.16;
-    let ah = rr.height() * 0.30; // полу-высота треугольника
-    let aw = rr.width() * 0.28; // длина
-    p.add(Shape::convex_polygon(
-        vec![
-            Pos2::new(ax - aw * 0.45, ay - ah),
-            Pos2::new(ax - aw * 0.45, ay + ah),
-            Pos2::new(ax + aw * 0.55, ay),
-        ],
+    line_icon(p, r, c, &[(14.5, 1.5), (18., 5.), (14.5, 8.5)]);
+    line_icon(
+        p,
+        r,
         c,
-        Stroke::NONE,
-    ));
-    // стрелка на нижней грани, у левого конца — влево
-    let by = rr.bottom();
-    let bx = rr.left() + rr.width() * 0.16;
-    p.add(Shape::convex_polygon(
-        vec![
-            Pos2::new(bx + aw * 0.45, by - ah),
-            Pos2::new(bx + aw * 0.45, by + ah),
-            Pos2::new(bx - aw * 0.55, by),
-        ],
-        c,
-        Stroke::NONE,
-    ));
+        &[(21., 13.), (21., 16.), (20., 18.), (18., 19.), (6., 19.)],
+    );
+    line_icon(p, r, c, &[(9.5, 15.5), (6., 19.), (9.5, 22.5)]);
     if one {
-        let ctr = rr.center();
-        let font = eframe::egui::FontId::proportional(rr.height() * 0.66);
-        p.text(ctr, eframe::egui::Align2::CENTER_CENTER, "1", font.clone(), c);
         p.text(
-            Pos2::new(ctr.x + 0.5, ctr.y),
+            r.center(),
             eframe::egui::Align2::CENTER_CENTER,
             "1",
-            font,
+            crate::theme::bold(9.0),
             c,
         );
     }
@@ -192,9 +167,10 @@ pub fn heart(p: &Painter, r: Rect, c: Color32, filled: bool) {
     if filled {
         p.add(Shape::convex_polygon(pts, c, Stroke::NONE));
     } else {
-        p.add(Shape::Path(
-            eframe::egui::epaint::PathShape::closed_line(pts, Stroke::new(1.7, c)),
-        ));
+        p.add(Shape::Path(eframe::egui::epaint::PathShape::closed_line(
+            pts,
+            Stroke::new(1.7, c),
+        )));
     }
 }
 
@@ -228,7 +204,9 @@ fn arc(p: &Painter, center: Pos2, radius: f32, a0: f32, a1: f32, st: Stroke) {
             Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
         })
         .collect();
-    p.add(Shape::Path(eframe::egui::epaint::PathShape::line(pts, st)));
+    p.add(Shape::Path(eframe::egui::epaint::PathShape::closed_line(
+        pts, st,
+    )));
 }
 
 pub fn volume(p: &Painter, r: Rect, c: Color32, level: u8) {
@@ -247,10 +225,24 @@ pub fn volume(p: &Painter, r: Rect, c: Color32, level: u8) {
     let x0 = r.left() + r.width() * 0.5;
     let st = Stroke::new(1.6, c);
     if level >= 1 {
-        arc(p, Pos2::new(x0, r.center().y), r.height() * 0.28, -0.7, 0.7, st);
+        arc(
+            p,
+            Pos2::new(x0, r.center().y),
+            r.height() * 0.28,
+            -0.7,
+            0.7,
+            st,
+        );
     }
     if level >= 2 {
-        arc(p, Pos2::new(x0, r.center().y), r.height() * 0.52, -0.65, 0.65, st);
+        arc(
+            p,
+            Pos2::new(x0, r.center().y),
+            r.height() * 0.52,
+            -0.65,
+            0.65,
+            st,
+        );
     }
     if level == 0 {
         // крестик
@@ -263,11 +255,23 @@ pub fn volume(p: &Painter, r: Rect, c: Color32, level: u8) {
 }
 
 pub fn plus(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.28);
+    let r = shrink(r, r.width() * 0.10);
     let w = r.width().max(2.0) * 0.5;
     let st = Stroke::new(2.0, c);
-    p.line_segment([Pos2::new(r.center().x - w, r.center().y), Pos2::new(r.center().x + w, r.center().y)], st);
-    p.line_segment([Pos2::new(r.center().x, r.center().y - w), Pos2::new(r.center().x, r.center().y + w)], st);
+    p.line_segment(
+        [
+            Pos2::new(r.center().x - w, r.center().y),
+            Pos2::new(r.center().x + w, r.center().y),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.center().x, r.center().y - w),
+            Pos2::new(r.center().x, r.center().y + w),
+        ],
+        st,
+    );
 }
 
 pub fn search(p: &Painter, r: Rect, c: Color32) {
@@ -276,7 +280,10 @@ pub fn search(p: &Painter, r: Rect, c: Color32) {
     let cy = r.top() + r.height() * 0.38;
     p.circle_stroke(Pos2::new(cx, cy), r.width() * 0.32, Stroke::new(1.8, c));
     p.line_segment(
-        [Pos2::new(cx + r.width() * 0.24, cy + r.width() * 0.24), r.right_bottom()],
+        [
+            Pos2::new(cx + r.width() * 0.24, cy + r.width() * 0.24),
+            r.right_bottom(),
+        ],
         Stroke::new(1.8, c),
     );
 }
@@ -284,20 +291,27 @@ pub fn search(p: &Painter, r: Rect, c: Color32) {
 pub fn dots(p: &Painter, r: Rect, c: Color32) {
     let cx = r.center().x;
     let cy = r.center().y;
-    let d = r.width() * 0.18;
+    let d = r.width() * 0.27;
     for dx in [-d, 0.0, d] {
-        p.add(Shape::circle_filled(Pos2::new(cx + dx, cy), r.width() * 0.09, c));
+        p.add(Shape::circle_filled(
+            Pos2::new(cx + dx, cy),
+            r.width() * 0.09,
+            c,
+        ));
     }
 }
 
 pub fn list(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.2);
+    let r = shrink(r, r.width() * 0.08);
     let st = Stroke::new(1.8, c);
     let n = 3;
     for i in 0..n {
         let y = r.top() + r.height() * (i as f32 + 0.5) / n as f32;
         p.line_segment(
-            [Pos2::new(r.left(), y), Pos2::new(r.left() + r.width() * 0.72, y)],
+            [
+                Pos2::new(r.left(), y),
+                Pos2::new(r.left() + r.width() * 0.72, y),
+            ],
             st,
         );
         p.add(Shape::circle_filled(
@@ -314,7 +328,10 @@ pub fn music_note(p: &Painter, r: Rect, c: Color32) {
     let nc = Pos2::new(r.left() + rad, r.bottom() - rad);
     let top = Pos2::new(r.left() + rad * 2.0, r.top() + r.height() * 0.08);
     p.add(Shape::circle_filled(nc, rad, c));
-    p.line_segment([Pos2::new(nc.x + rad * 0.6, nc.y - rad * 0.4), top], Stroke::new(1.9, c));
+    p.line_segment(
+        [Pos2::new(nc.x + rad * 0.6, nc.y - rad * 0.4), top],
+        Stroke::new(1.9, c),
+    );
     p.line_segment(
         [top, Pos2::new(r.right(), top.y + r.height() * 0.14)],
         Stroke::new(1.9, c),
@@ -332,7 +349,13 @@ pub fn trash(p: &Painter, r: Rect, c: Color32) {
         ],
         st,
     );
-    p.line_segment([Pos2::new(r.center().x - r.width() * 0.18, r.top()), Pos2::new(r.center().x + r.width() * 0.18, r.top())], st);
+    p.line_segment(
+        [
+            Pos2::new(r.center().x - r.width() * 0.18, r.top()),
+            Pos2::new(r.center().x + r.width() * 0.18, r.top()),
+        ],
+        st,
+    );
     let body = Rect::from_min_max(
         Pos2::new(r.left() + r.width() * 0.12, r.top() + r.height() * 0.16),
         Pos2::new(r.right() - r.width() * 0.12, r.bottom()),
@@ -340,24 +363,42 @@ pub fn trash(p: &Painter, r: Rect, c: Color32) {
     p.rect_stroke(body, 2, st, eframe::egui::StrokeKind::Middle);
     for i in 1..3 {
         let x = body.left() + body.width() * (i as f32 / 3.0);
-        p.line_segment([Pos2::new(x, body.top() + 2.0), Pos2::new(x, body.bottom() - 2.0)], st);
+        p.line_segment(
+            [
+                Pos2::new(x, body.top() + 2.0),
+                Pos2::new(x, body.bottom() - 2.0),
+            ],
+            st,
+        );
     }
 }
 
 #[allow(dead_code)]
 pub fn close(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.28);
+    let r = shrink(r, r.width() * 0.10);
     let st = Stroke::new(1.9, c);
     p.line_segment([r.left_top(), r.right_bottom()], st);
     p.line_segment([r.left_bottom(), r.right_top()], st);
 }
 
 pub fn cloud(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.18);
+    let r = shrink(r, r.width() * 0.08);
     let cy = r.center().y + r.height() * 0.06;
-    p.add(Shape::circle_filled(Pos2::new(r.left() + r.width() * 0.24, cy), r.height() * 0.22, c));
-    p.add(Shape::circle_filled(Pos2::new(r.left() + r.width() * 0.48, r.top() + r.height() * 0.3), r.height() * 0.3, c));
-    p.add(Shape::circle_filled(Pos2::new(r.left() + r.width() * 0.74, cy), r.height() * 0.24, c));
+    p.add(Shape::circle_filled(
+        Pos2::new(r.left() + r.width() * 0.24, cy),
+        r.height() * 0.22,
+        c,
+    ));
+    p.add(Shape::circle_filled(
+        Pos2::new(r.left() + r.width() * 0.48, r.top() + r.height() * 0.3),
+        r.height() * 0.3,
+        c,
+    ));
+    p.add(Shape::circle_filled(
+        Pos2::new(r.left() + r.width() * 0.74, cy),
+        r.height() * 0.24,
+        c,
+    ));
     p.add(Shape::rect_filled(
         Rect::from_min_max(
             Pos2::new(r.left() + r.width() * 0.2, cy - r.height() * 0.02),
@@ -369,7 +410,7 @@ pub fn cloud(p: &Painter, r: Rect, c: Color32) {
 }
 
 pub fn folder(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.18);
+    let r = shrink(r, r.width() * 0.08);
     let st = Stroke::new(1.8, c);
     let pts = vec![
         Pos2::new(r.left(), r.top() + r.height() * 0.1),
@@ -380,7 +421,9 @@ pub fn folder(p: &Painter, r: Rect, c: Color32) {
         Pos2::new(r.right(), r.bottom()),
         Pos2::new(r.left(), r.bottom()),
     ];
-    p.add(Shape::Path(eframe::egui::epaint::PathShape::line(pts, st)));
+    p.add(Shape::Path(eframe::egui::epaint::PathShape::closed_line(
+        pts, st,
+    )));
 }
 
 /// Анимированные «эквалайзерные» полоски (для играющего трека).

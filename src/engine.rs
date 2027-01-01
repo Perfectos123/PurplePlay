@@ -2,11 +2,40 @@
 //! пауза, громкость, скорость, позиция, признак конца.
 
 use crate::decoder::DecodedAudio;
-use rodio::buffer::SamplesBuffer;
+use rodio::Source;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::time::Instant;
+
+// Перемотка и повторы разделяют исходный буфер, без копирования PCM.
+struct AudioSlice {
+    audio: Arc<DecodedAudio>,
+    indices: std::ops::Range<usize>,
+}
+impl Iterator for AudioSlice {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.indices.next().map(|i| self.audio.samples[i])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+impl Source for AudioSlice {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> NonZeroU16 {
+        nzu16(self.audio.channels as u16)
+    }
+    fn sample_rate(&self) -> NonZeroU32 {
+        nzu32(self.audio.sample_rate)
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
 
 struct PlayState {
     track_id: u64,
@@ -68,19 +97,16 @@ impl Engine {
         let s1 = (((r.1) * sr as f32).round() as usize)
             .saturating_mul(ch)
             .min(audio.samples.len());
-        let data: Vec<f32> = if s1 > s0 {
-            audio.samples[s0..s1].to_vec()
-        } else {
-            vec![0.0; 8]
-        };
-
-        let player = Player::connect_new(&self._device.mixer());
+        let player = Player::connect_new(self._device.mixer());
         player.set_volume(self.volume);
         player.set_speed(self.speed);
-        player.append(SamplesBuffer::new(nzu16(ch as u16), nzu32(sr), data));
         if paused {
             player.pause();
         }
+        player.append(AudioSlice {
+            audio: audio.clone(),
+            indices: s0.min(s1)..s1,
+        });
         // Прежний Player дропнется и остановится.
         self.player = Some(player);
         self.st = Some(PlayState {
@@ -176,5 +202,36 @@ impl Engine {
     pub fn stop(&mut self) {
         self.player = None;
         self.st = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_slice_respects_stereo_boundaries() {
+        let audio = Arc::new(DecodedAudio {
+            samples: vec![0., 0., 0.25, -0.25, 0.5, -0.5, 0., 0.],
+            channels: 2,
+            sample_rate: 44100,
+            title: None,
+            artist: None,
+            cover: None,
+        });
+        let slice = AudioSlice {
+            audio: audio.clone(),
+            indices: 2..6,
+        };
+        assert_eq!(slice.channels().get(), 2);
+        assert_eq!(slice.sample_rate().get(), 44100);
+        assert_eq!(slice.collect::<Vec<_>>(), &audio.samples[2..6]);
+        assert_eq!(
+            AudioSlice {
+                audio,
+                indices: 8..8
+            }
+            .next(),
+            None
+        );
     }
 }

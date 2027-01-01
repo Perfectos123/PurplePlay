@@ -6,7 +6,9 @@ use crate::library::FAVORITES_ID;
 use crate::loader::{next_token, Job};
 use crate::scclient::ScTrack;
 use crate::theme::*;
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2,
+};
 
 // ---------- Общие помощники ----------
 
@@ -17,16 +19,24 @@ pub fn icon_button(
     tooltip: &str,
     draw: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let mut resp = ui.interact(
+        rect.expand(4.0),
+        ui.next_auto_id().with("hit"),
+        Sense::click(),
+    );
     let hovered = resp.hovered();
     if hovered || active {
         let fill = if active {
-            Color32::from_rgba_premultiplied(139, 92, 246, 36)
+            Color32::from_rgba_unmultiplied(139, 92, 246, 36)
         } else {
             SURFACE_2
         };
-        ui.painter()
-            .add(Shape::rect_filled(rect.expand(7.0), CornerRadius::same(9), fill));
+        ui.painter().add(Shape::rect_filled(
+            rect.expand(7.0),
+            CornerRadius::same(9),
+            fill,
+        ));
     }
     let color = if active {
         ACCENT_BRIGHT
@@ -61,7 +71,10 @@ pub fn accent_button(ui: &mut egui::Ui, label: &str, with_play: bool) -> egui::R
     if with_play {
         icons::play(
             &p,
-            Rect::from_min_size(rect.left_top() + Vec2::new(12.0, 8.0), Vec2::new(12.0, 14.0)),
+            Rect::from_min_size(
+                rect.left_top() + Vec2::new(12.0, 8.0),
+                Vec2::new(12.0, 14.0),
+            ),
             Color32::WHITE,
         );
     }
@@ -76,13 +89,13 @@ pub fn accent_button(ui: &mut egui::Ui, label: &str, with_play: bool) -> egui::R
 }
 
 pub fn time_label_text(ui: &mut egui::Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 16.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 42.0), Sense::hover());
     let p = ui.painter_at(rect);
     p.text(
-        Pos2::new(rect.right(), rect.center().y),
-        Align2::RIGHT_CENTER,
+        rect.center(),
+        Align2::CENTER_CENTER,
         text,
-        FontId::monospace(11.0),
+        FontId::proportional(12.0),
         TEXT_DIM,
     );
 }
@@ -97,135 +110,278 @@ pub fn draw_truncated(
     color: Color32,
     max_w: f32,
 ) {
-    let width = |s: String| -> f32 {
-        p.layout_no_wrap(s, font.clone(), color).size().x
-    };
+    let width = |s: String| -> f32 { p.layout_no_wrap(s, font.clone(), color).size().x };
     if width(text.to_owned()) <= max_w {
         p.text(pos, anchor, text, font, color);
         return;
     }
     let full: Vec<char> = text.chars().collect();
-    let mut n = ((full.len() as f32) * (max_w / width(text.to_owned())).max(0.05)) as usize;
-    if n > full.len() {
-        n = full.len();
-    }
-    while n > 1 && width(full[..n].iter().collect::<String>() + "…") > max_w {
-        n -= 1;
+    let mut n = full.len();
+    let mut lo = 0;
+    while lo < n {
+        let mid = (lo + n).div_ceil(2);
+        if width(full[..mid].iter().collect::<String>() + "…") <= max_w {
+            lo = mid;
+        } else {
+            n = mid - 1;
+        }
     }
     let mut s: String = full[..n].iter().collect();
     s.push('…');
     p.text(pos, anchor, s, font, color);
 }
 
-// ---------- Сайдбар ----------
+pub fn workspace(app: &mut App, ui: &mut egui::Ui, hovered: bool) {
+    let screen = ui.max_rect();
+    let p = ui.painter();
+    p.rect_filled(screen, 0, BG);
+    egui::Image::from_texture(&app.art.frost)
+        .tint(white(40))
+        .paint_at(ui, screen);
+    let bounds = screen.shrink(16.0);
+    let mut bar = bounds;
+    bar.min.y = bar.bottom() - 122.0;
+    let mut nav = bounds;
+    nav.max.y = bar.top() - 16.0;
+    nav.max.x = nav.left() + (screen.width() * 0.20).clamp(210.0, 265.0);
+    let main = Rect::from_min_max(
+        Pos2::new(nav.right() + 22.0, nav.top()),
+        Pos2::new(bounds.right() - 4.0, nav.bottom()),
+    );
+    app.art.panel(ui, nav, false);
+    app.art.panel(ui, bar, true);
+    let mut child = |name: &str, r: Rect| {
+        let mut u = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(r));
+        u.set_clip_rect(r);
+        u
+    };
+    sidebar(app, &mut child("nav", nav.shrink(13.0)));
+    content(app, &mut child("main", main));
+    crate::playerbar::show(app, &mut child("bar", bar.shrink2(Vec2::new(21.0, 9.0))));
+    if hovered {
+        dnd_overlay(ui);
+    }
+}
 
-pub fn sidebar(app: &mut App, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-        let p = ui.painter_at(r);
-        glow(&p, r.center(), 16.0, ACCENT, 2);
-        icons::bolt(&p, r, ACCENT_BRIGHT);
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("PurplePlay")
-                .size(17.0)
-                .color(ACCENT_BRIGHT)
-                .strong(),
-        );
-    });
-    ui.add_space(16.0);
+pub fn cover(app: &mut App, ui: &egui::Ui, id: u64, r: Rect) {
+    if let Some(texture) = app.artwork_tex(ui.ctx(), id) {
+        egui::Image::from_texture(&texture)
+            .corner_radius(8)
+            .paint_at(ui, r);
+    } else {
+        app.art.tile(ui, r, id);
+    }
+    ui.painter()
+        .rect_stroke(r, 8, Stroke::new(1.0, white(24)), egui::StrokeKind::Inside);
+}
 
-    let lib_count = app.lib.tracks.len();
-    let fav_count = app
+fn navigate(app: &mut App, view: View) {
+    app.view = view;
+    app.search.clear();
+    app.rename_pl = None;
+}
+
+fn new_playlist(app: &mut App, track: Option<u64>) {
+    let n = app
+        .lib
+        .playlists
+        .iter()
+        .filter(|p| p.id != FAVORITES_ID)
+        .count()
+        + 1;
+    let name = format!("Плейлист {n}");
+    let id = app.lib.add_playlist(name.clone());
+    if let Some(t) = track {
+        app.lib.playlist_mut(id).unwrap().track_ids.push(t);
+    }
+    navigate(app, View::Playlist(id));
+    app.rename_pl = Some(id);
+    app.rename_buf = name;
+}
+
+fn subsection(ui: &mut egui::Ui, label: &str) -> Rect {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    ui.painter().text(
+        r.left_center() + Vec2::new(13.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        bold(10.5),
+        TEXT_FAINT,
+    );
+    r
+}
+
+fn sidebar(app: &mut App, ui: &mut egui::Ui) {
+    let compact = ui.available_height() < 500.0;
+    ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
+    let (brand, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), if compact { 46.0 } else { 62.0 }),
+        Sense::hover(),
+    );
+    let p = ui.painter_at(brand);
+    let center = brand.left_center() + Vec2::new(29.0, 0.0);
+    glow(&p, center, 32.0, ACCENT, 8);
+    let logo = Rect::from_center_size(center, Vec2::splat(35.0));
+    glass(&p, logo, 13, ACCENT);
+    icons::bolt(&p, logo.shrink(2.0), Color32::WHITE);
+    p.text(
+        brand.left_center() + Vec2::new(57.0, -1.0),
+        Align2::LEFT_CENTER,
+        "PurplePlay",
+        bold(21.0),
+        TEXT,
+    );
+    ui.add_space(if compact { 3.0 } else { 13.0 });
+    let fav = app
         .lib
         .playlist(FAVORITES_ID)
-        .map(|p| p.track_ids.len())
-        .unwrap_or(0);
+        .map_or(0, |p| p.track_ids.len());
     let r = nav_item(
         ui,
         app.view == View::Library,
         "Библиотека",
-        Some(lib_count),
-        |p, r, c| icons::music_note(p, r, c),
+        Some(app.lib.tracks.len()),
+        icons::music_note,
     );
     app.probe("nav_library", r.rect);
     if r.clicked() {
-        app.view = View::Library;
+        navigate(app, View::Library)
     }
     let r = nav_item(
         ui,
         app.view == View::Favorites,
         "Избранное",
-        Some(fav_count),
+        Some(fav),
         |p, r, c| icons::heart(p, r, c, false),
     );
     app.probe("nav_fav", r.rect);
     if r.clicked() {
-        app.view = View::Favorites;
+        navigate(app, View::Favorites)
     }
-
-    ui.add_space(12.0);
-    ui.label(egui::RichText::new("ПЛЕЙЛИСТЫ").size(11.0).color(TEXT_FAINT));
-    ui.add_space(4.0);
-
-    let playlists: Vec<(u64, String, usize)> = app
+    let r = nav_item(
+        ui,
+        app.queue_win,
+        "Очередь",
+        Some(app.queue.len()),
+        icons::list,
+    );
+    if r.clicked() {
+        app.queue_win = !app.queue_win;
+    }
+    ui.add_space(if compact { 2.0 } else { 11.0 });
+    ui.separator();
+    if !compact {
+        ui.add_space(5.0);
+    }
+    let head = subsection(ui, "ПЛЕЙЛИСТЫ");
+    let plus = Rect::from_center_size(
+        head.right_center() - Vec2::new(18.0, 0.0),
+        Vec2::splat(28.0),
+    );
+    let add = ui
+        .interact(plus, ui.scope_id().with("new"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Новый плейлист");
+    app.probe("nav_new_pl", plus);
+    glass(
+        ui.painter(),
+        plus,
+        14,
+        white(if add.hovered() { 38 } else { 14 }),
+    );
+    icons::plus(ui.painter(), plus.shrink(6.0), TEXT);
+    if add.clicked() {
+        new_playlist(app, None)
+    }
+    let lists: Vec<_> = app
         .lib
         .playlists
         .iter()
         .filter(|p| p.id != FAVORITES_ID)
-        .map(|p| (p.id, p.name.clone(), p.track_ids.len()))
+        .map(|p| {
+            (
+                p.id,
+                p.name.clone(),
+                p.track_ids.len(),
+                p.track_ids.first().copied(),
+            )
+        })
         .collect();
-    for (pid, name, count) in playlists {
-        let selected = app.view == View::Playlist(pid);
-        let r = nav_item(ui, selected, &name, Some(count), |p, r, c| {
-            icons::music_note(p, r, c)
-        });
-        app.probe(&format!("nav_pl_{pid}"), r.rect);
-        if r.clicked() {
-            app.view = View::Playlist(pid);
-        }
-        r.context_menu(|ui| {
-            if ui.button("Переименовать").clicked() {
-                app.rename_pl = Some(pid);
-                app.rename_buf = name.clone();
-                app.view = View::Playlist(pid);
-                ui.close();
-            }
-            if ui.button("Удалить плейлист").clicked() {
-                app.lib.remove_playlist(pid);
-                if app.view == View::Playlist(pid) {
-                    app.view = View::Library;
+    let height = (ui.available_height() - 133.0).max(44.0);
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(44.0)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if lists.is_empty() {
+                let r = nav_item(ui, false, "Новый плейлист", None, icons::plus);
+                if r.clicked() {
+                    new_playlist(app, None)
                 }
-                ui.close();
+            }
+            for (id, name, n, first) in lists {
+                let r = nav_item(
+                    ui,
+                    app.view == View::Playlist(id),
+                    &name,
+                    Some(n),
+                    |_, _, _| {},
+                );
+                if !ui.is_rect_visible(r.rect) {
+                    continue;
+                }
+                let thumb = Rect::from_center_size(
+                    r.rect.left_center() + Vec2::new(25.0, 0.0),
+                    Vec2::splat(31.0),
+                );
+                if let Some(t) = first {
+                    cover(app, ui, t, thumb)
+                } else {
+                    app.art.tile(ui, thumb, id)
+                }
+                app.probe(&format!("nav_pl_{id}"), r.rect);
+                if r.clicked() {
+                    navigate(app, View::Playlist(id));
+                }
+                r.context_menu(|ui| {
+                    playlist_menu(app, ui, id, &name);
+                });
             }
         });
-    }
-    let r = nav_item(ui, false, "Новый плейлист", None, |p, r, c| {
-        icons::plus(p, r, c)
-    });
-    app.probe("nav_new_pl", r.rect);
-    if r.clicked() {
-        let n = app.lib.playlists.len();
-        let id = app.lib.add_playlist(format!("Плейлист {n}"));
-        app.view = View::Playlist(id);
-        app.rename_pl = Some(id);
-        app.rename_buf = format!("Плейлист {n}");
-    }
-
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.add_space(8.0);
-        let r = source_button(ui, "Файлы с диска…", |p, r, c| icons::folder(p, r, c));
-        app.probe("files_open", r.rect);
-        if r.clicked() {
-            app.workers.send(Job::PickFiles);
-        }
-        ui.add_space(4.0);
-        let r = source_button(ui, "Из SoundCloud…", |p, r, c| icons::cloud(p, r, c));
+        let r = nav_item(ui, false, "SoundCloud", None, |p, r, _| {
+            icons::cloud(p, r, Color32::from_rgb(255, 154, 107))
+        });
         app.probe("sc_open", r.rect);
         if r.clicked() {
             app.sc_win.open = true;
         }
+        let r = nav_item(ui, false, "Файлы с диска", None, icons::folder);
+        app.probe("files_open", r.rect);
+        if r.clicked() {
+            app.workers.send(Job::PickFiles(app.import_target()));
+        }
+        ui.separator();
     });
+}
+
+fn playlist_menu(app: &mut App, ui: &mut egui::Ui, id: u64, name: &str) {
+    if ui.button("Переименовать").clicked() {
+        navigate(app, View::Playlist(id));
+        app.rename_pl = Some(id);
+        app.rename_buf = name.into();
+        ui.close();
+    }
+    if ui
+        .button(egui::RichText::new("Удалить плейлист").color(DANGER))
+        .clicked()
+    {
+        app.lib.remove_playlist(id);
+        if app.view == View::Playlist(id) {
+            navigate(app, View::Library)
+        }
+        ui.close();
+    }
 }
 
 fn nav_item(
@@ -235,503 +391,481 @@ fn nav_item(
     count: Option<usize>,
     icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-    let p = ui.painter_at(rect);
-    let hov = resp.hovered();
-    if selected || hov {
-        let bg = if selected { SURFACE_3 } else { SURFACE_2 };
-        p.add(Shape::rect_filled(rect, CornerRadius::same(9), bg));
-    }
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+    let p = ui.painter_at(r);
+    let c = if selected || resp.hovered() {
+        TEXT
+    } else {
+        TEXT_DIM
+    };
     if selected {
-        p.add(Shape::rect_filled(
-            Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
-            CornerRadius::same(2),
-            ACCENT,
-        ));
+        glass(
+            &p,
+            r,
+            14,
+            Color32::from_rgba_unmultiplied(157, 111, 255, 70),
+        );
+    } else if resp.hovered() {
+        p.rect_filled(r, 14, white(15));
     }
-    let ir = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 9.0), Vec2::splat(16.0));
-    icon(&p, ir, if selected { ACCENT_BRIGHT } else { TEXT_DIM });
+    icon(
+        &p,
+        Rect::from_center_size(r.left_center() + Vec2::new(25.0, 0.0), Vec2::splat(21.0)),
+        if selected { ACCENT_BRIGHT } else { c },
+    );
     draw_truncated(
         &p,
-        Pos2::new(rect.left() + 36.0, rect.center().y),
+        r.left_center() + Vec2::new(51.0, 0.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.5),
-        if selected { TEXT } else { TEXT_DIM },
-        rect.width() - 36.0 - 34.0,
+        FontId::proportional(14.0),
+        c,
+        r.width() - if count.is_some() { 86.0 } else { 55.0 },
     );
     if let Some(n) = count {
         p.text(
-            Pos2::new(rect.right() - 8.0, rect.center().y),
+            r.right_center() - Vec2::new(13.0, 0.0),
             Align2::RIGHT_CENTER,
-            format!("{n}"),
-            FontId::proportional(11.0),
-            TEXT_FAINT,
+            n.to_string(),
+            FontId::proportional(12.0),
+            if selected { TEXT } else { TEXT_FAINT },
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn source_button(
+fn action(
     ui: &mut egui::Ui,
+    key: &str,
+    r: Rect,
     label: &str,
+    primary: bool,
     icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
-    let p = ui.painter_at(rect);
-    let hov = resp.hovered();
-    p.add(Shape::rect_filled(
-        rect,
-        CornerRadius::same(10),
-        if hov { SURFACE_3 } else { SURFACE_2 },
-    ));
-    if hov {
-        p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
-    }
-    let ir = Rect::from_min_size(rect.left_top() + Vec2::new(11.0, 11.0), Vec2::splat(16.0));
-    icon(&p, ir, if hov { ACCENT_BRIGHT } else { TEXT_DIM });
+    let resp = ui
+        .interact(r, ui.scope_id().with(key), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let hover = resp.hovered();
+    let fill = if primary {
+        if hover {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(224, 205, 255)
+        }
+    } else {
+        white(if hover { 58 } else { 27 })
+    };
+    let fg = if primary { BG_2 } else { TEXT };
+    glass(p, r, 22, fill);
+    let icon_pos = if label.is_empty() {
+        r.center()
+    } else {
+        r.left_center() + Vec2::new(24.0, 0.0)
+    };
+    icon(p, Rect::from_center_size(icon_pos, Vec2::splat(20.0)), fg);
     p.text(
-        Pos2::new(rect.left() + 38.0, rect.center().y),
+        r.left_center() + Vec2::new(41.0, 0.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.5),
-        if hov { TEXT } else { TEXT_DIM },
+        bold(13.5),
+        fg,
     );
     resp
 }
 
-// ---------- Центральная область ----------
-
-pub fn content(app: &mut App, ui: &mut egui::Ui, hovered_files: bool) {
-    header(app, ui);
-    ui.add_space(6.0);
-    if let Some(id) = app.now_playing {
-        if app.lib.track(id).is_some() {
-            now_playing_card(app, ui, id);
-            ui.add_space(8.0);
-        }
-    }
-    if app.lib.tracks.is_empty() && matches!(app.view, View::Library) {
-        empty_state(app, ui);
-    } else {
-        let ids = app.view_track_ids();
-        if ids.is_empty() {
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(match app.view {
-                        View::Favorites => "В избранном пока пусто — жмите ♥ у трека",
-                        View::Playlist(_) => "Плейлист пуст. Добавьте треки через меню «⋯»",
-                        _ => "Ничего не найдено",
-                    })
-                    .size(14.0)
-                    .color(TEXT_DIM),
-                );
-            });
-        } else {
-            track_list(app, ui, &ids);
-        }
-    }
-    if hovered_files {
-        dnd_overlay(ui);
-    }
+fn count_label(n: usize) -> String {
+    let noun = match (n % 100, n % 10) {
+        (11..=14, _) => "треков",
+        (_, 1) => "трек",
+        (_, 2..=4) => "трека",
+        _ => "треков",
+    };
+    format!("{n} {noun}")
 }
 
-fn header(app: &mut App, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        match app.view {
-            View::Playlist(pid) if app.rename_pl == Some(pid) => {
-                let mut buf = std::mem::take(&mut app.rename_buf);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut buf)
-                        .desired_width(240.0)
-                        .font(egui::TextStyle::Heading),
-                );
-                if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || ui.button("✓").clicked()
-                {
-                    if !buf.trim().is_empty() {
-                        if let Some(p) = app.lib.playlist_mut(pid) {
-                            p.name = buf.trim().to_string();
-                        }
-                        app.lib.mark_dirty();
-                    }
-                    app.rename_pl = None;
-                }
-                app.rename_buf = buf;
-            }
-            v => {
-                let (title, sub) = match v {
-                    View::Library => ("Библиотека".to_string(), format!("{} треков", app.lib.tracks.len())),
-                    View::Favorites => (
-                        "Избранное".to_string(),
-                        format!(
-                            "{} треков",
-                            app.lib
-                                .playlist(FAVORITES_ID)
-                                .map(|p| p.track_ids.len())
-                                .unwrap_or(0)
-                        ),
-                    ),
-                    View::Playlist(pid) => (
-                        app.lib
-                            .playlist(pid)
-                            .map(|p| p.name.clone())
-                            .unwrap_or_default(),
-                        format!(
-                            "{} треков",
-                            app.lib
-                                .playlist(pid)
-                                .map(|p| p.track_ids.len())
-                                .unwrap_or(0)
-                        ),
-                    ),
-                };
-                ui.label(egui::RichText::new(title).size(20.0).strong().color(TEXT));
-                ui.label(egui::RichText::new(sub).size(12.5).color(TEXT_FAINT));
-            }
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Поиск (самый правый элемент). Обычный виджет — никаких put().
-            let edit = ui.add_sized(
-                [190.0, 30.0],
-                egui::TextEdit::singleline(&mut app.search).hint_text("Поиск…"),
-            );
-            app.probe("search", edit.rect);
-            // Кнопка очистки — левее поля.
-            if !app.search.is_empty() {
-                let clear = icon_button(ui, 16.0, false, "Очистить поиск", |p, r, c| {
-                    icons::close(p, r, c)
-                });
-                app.probe("search_clear", clear.rect);
-                if clear.clicked() {
-                    app.search.clear();
-                }
-            }
-            // Иконка-лупа — ещё левее.
-            let (sr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icons::search(&ui.painter_at(sr), sr, TEXT_FAINT);
-
-            // Кнопки на панели заголовка
-            if matches!(app.view, View::Playlist(_) | View::Favorites | View::Library) {
-                let has = !app.view_track_ids().is_empty();
-                if has {
-                    let ids = app.view_track_ids();
-                    let r = accent_button(ui, "Играть всё", true);
-                    app.probe("play_all", r.rect);
-                    if r.clicked() {
-                        app.play_from(ids, 0);
-                    }
-                }
-                if let View::Playlist(pid) = app.view {
-                    if pid != FAVORITES_ID {
-                        let r = icon_button(ui, 20.0, false, "Переименовать плейлист", |p, r, c| {
-                            p.text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                "✎",
-                                FontId::proportional(15.0),
-                                c,
-                            );
-                        });
-                        app.probe("rename_btn", r.rect);
-                        if r.clicked() {
-                            app.rename_buf =
-                                app.lib.playlist(pid).map(|p| p.name.clone()).unwrap_or_default();
-                            app.rename_pl = Some(pid);
-                        }
-                    }
-                }
-            }
-        });
-    });
-}
-
-fn now_playing_card(app: &mut App, ui: &mut egui::Ui, id: u64) {
-    let Some(track) = app.lib.track(id).cloned() else {
-        return;
+fn banner(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
+    let h = (ui.available_height() * 0.31).clamp(170.0, 246.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let uv_h = (3.0 * h / r.width()).min(1.0);
+    egui::Image::from_texture(&app.art.dusk)
+        .uv(Rect::from_center_size(
+            Pos2::new(0.5, 0.54_f32.min(1.0 - uv_h * 0.5)),
+            Vec2::new(1.0, uv_h),
+        ))
+        .corner_radius(23)
+        .paint_at(ui, r);
+    let p = ui.painter_at(r);
+    p.rect_stroke(r, 23, Stroke::new(1.0, white(46)), egui::StrokeKind::Inside);
+    let (label, title) = match app.view {
+        View::Library => ("МЕДИАТЕКА", "Моя музыка".to_string()),
+        View::Favorites => ("КОЛЛЕКЦИЯ", "Избранное".into()),
+        View::Playlist(id) => (
+            "ПЛЕЙЛИСТ",
+            app.lib
+                .playlist(id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+        ),
     };
-    let h = 106.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
-    let p = ui.painter_at(rect);
-    p.add(Shape::rect_filled(rect, CornerRadius::same(14), SURFACE));
-    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, SURFACE_3), egui::StrokeKind::Middle);
-
-    // Обложка
-    let art_r = Rect::from_min_size(rect.left_top() + Vec2::new(12.0, 13.0), Vec2::splat(80.0));
-    let ctx = ui.ctx().clone();
-    let tex = app.artwork_tex(&ctx, id);
-    match tex {
-        Some(t) => {
-            // paint_at: рисует в rect, не трогая курсор лейаута
-            egui::Image::from_texture(&t).corner_radius(10).paint_at(ui, art_r);
-        }
-        None => {
-            v_gradient(&p, art_r, ACCENT_DEEP, BG_2);
-            icons::music_note(&p, art_r.shrink(26.0), ACCENT_BRIGHT);
-        }
-    }
-
-    let tx = art_r.right() + 16.0;
-    draw_truncated(
-        &p,
-        Pos2::new(tx, rect.top() + 16.0),
-        Align2::LEFT_TOP,
-        &track.title,
-        FontId::proportional(18.0),
-        TEXT,
-        rect.width() - (tx - rect.left()) - 260.0,
+    let x = r.left() + 30.0;
+    let y = r.top() + h * 0.17;
+    p.text(
+        Pos2::new(x, y),
+        Align2::LEFT_CENTER,
+        label,
+        bold(11.0),
+        ACCENT_BRIGHT,
     );
-    let artist = if track.artist.is_empty() {
-        "Неизвестный исполнитель"
+    let title_pos = Pos2::new(x - 1.0, r.top() + h * 0.37);
+    let editing = matches!(app.view,View::Playlist(id) if app.rename_pl==Some(id));
+    if editing {
+        let width = (r.width() * 0.46).min(360.0);
+        let field = Rect::from_min_size(title_pos - Vec2::new(0.0, 17.0), Vec2::new(width, 34.0));
+        let edit = ui.place(
+            field,
+            egui::TextEdit::singleline(&mut app.rename_buf)
+                .font(bold(20.0))
+                .desired_width(width),
+        );
+        let confirm = ui.place(
+            field
+                .translate(Vec2::new(width + 10.0, 0.0))
+                .with_max_x(field.right() + 66.0),
+            egui::Button::new("OK"),
+        );
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.rename_pl = None;
+        } else if confirm.clicked()
+            || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        {
+            if let Some(pl) = app.rename_pl.and_then(|id| app.lib.playlist_mut(id)) {
+                if !app.rename_buf.trim().is_empty() {
+                    pl.name = app.rename_buf.trim().into();
+                    app.lib.mark_dirty();
+                }
+            }
+            app.rename_pl = None;
+        }
     } else {
-        &track.artist
-    };
-    draw_truncated(
-        &p,
-        Pos2::new(tx, rect.top() + 42.0),
-        Align2::LEFT_TOP,
-        artist,
-        FontId::proportional(13.0),
-        TEXT_DIM,
-        rect.width() - (tx - rect.left()) - 260.0,
-    );
-
-    // метка источника
-    let is_sc = matches!(track.source, crate::library::TrackSource::SoundCloud { .. });
-    if is_sc {
-        let tag_r = Rect::from_min_size(Pos2::new(tx, rect.top() + 64.0), Vec2::new(96.0, 20.0));
-        p.add(Shape::rect_filled(tag_r, CornerRadius::same(10), SURFACE_3));
-        icons::cloud(
+        draw_truncated(
             &p,
-            Rect::from_min_size(tag_r.left_top() + Vec2::new(6.0, 4.0), Vec2::splat(12.0)),
-            ACCENT_BRIGHT,
-        );
-        p.text(
-            Pos2::new(tag_r.left() + 22.0, tag_r.center().y),
+            title_pos,
             Align2::LEFT_CENTER,
-            "SoundCloud",
-            FontId::proportional(10.5),
-            TEXT_DIM,
+            &title,
+            bold((h * 0.21).min(46.0)),
+            TEXT,
+            r.width() * 0.64,
         );
     }
-
-    // правая часть карты: ⚡ + ♥ — interact() вместо put(Label):
-    // не создаёт лишних виджетов и не даёт текстовый курсор.
-    let fav = app.lib.is_favorite(id);
-    let heart_r = Rect::from_min_size(
-        Pos2::new(rect.right() - 50.0, rect.top() + (h - 24.0) / 2.0),
-        Vec2::splat(24.0),
-    );
-    let heart = ui
-        .interact(heart_r, ui.scope_id().with(("card_heart", id)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    app.probe("card_heart", heart_r);
-    icons::heart(&p, heart_r.shrink(3.0), if fav { ACCENT } else { TEXT_FAINT }, fav);
-    if heart.clicked() {
-        app.lib.toggle_favorite(id);
-    }
-    let _ = heart.on_hover_text(if fav { "Убрать из избранного" } else { "В избранное (F)" });
-
-    // ⚡-панель
-    let bolt_r = Rect::from_min_size(
-        Pos2::new(rect.right() - 250.0, rect.top() + (h - 30.0) / 2.0),
-        Vec2::new(185.0, 30.0),
-    );
-    let bolt = ui
-        .interact(bolt_r, ui.scope_id().with(("card_hl", id)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    app.probe("card_hl", bolt_r);
-    let on = app.lib.settings.play_hl_only && track.highlight.is_some();
-    p.add(Shape::rect_filled(
-        bolt_r,
-        CornerRadius::same(15),
-        if on {
-            Color32::from_rgba_premultiplied(139, 92, 246, 42)
-        } else if bolt.hovered() {
-            SURFACE_3
-        } else {
-            SURFACE_2
-        },
-    ));
-    if bolt.hovered() {
-        p.rect_stroke(
-            bolt_r,
-            CornerRadius::same(15),
-            Stroke::new(1.0, ACCENT),
-            egui::StrokeKind::Middle,
-        );
-    }
-    let label = match track.highlight {
-        Some((a, b)) if b > a => format!("⚡ Часть  {}–{}", fmt_time(a), fmt_time(b)),
-        _ => "⚡ Выделить часть".to_string(),
+    let blank = app.lib.tracks.is_empty();
+    let duration: f32 = if app.view == View::Library && app.search.is_empty() {
+        app.lib.tracks.iter().map(|t| t.duration).sum()
+    } else {
+        ids.iter()
+            .filter_map(|&id| app.lib.track(id))
+            .map(|t| t.duration)
+            .sum()
+    };
+    let meta = if blank {
+        "Добавьте треки с устройства или из SoundCloud".into()
+    } else if duration > 0.0 {
+        format!("{}   •   {}", count_label(ids.len()), fmt_time(duration))
+    } else {
+        count_label(ids.len())
     };
     p.text(
-        bolt_r.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.5),
-        if on { TEXT } else { TEXT_DIM },
+        Pos2::new(x, r.top() + h * 0.56),
+        Align2::LEFT_CENTER,
+        meta,
+        FontId::proportional(14.0),
+        TEXT_DIM,
     );
-    if bolt.clicked() {
-        if track.highlight.is_some() {
-            app.toggle_hl_playback();
-        } else {
-            app.toast(
-                "Выделите часть на волне внизу: зажмите Shift и потяните (или ПКМ по волне)",
-                false,
-            );
+    let btn = |left, w| {
+        Rect::from_min_size(
+            Pos2::new(x + left, r.bottom() - h * 0.11 - 40.0),
+            Vec2::new(w, 40.0),
+        )
+    };
+    if ids.is_empty() && !app.search.is_empty() {
+        if action(
+            ui,
+            "reset",
+            btn(0.0, 175.0),
+            "Сбросить поиск",
+            true,
+            icons::close,
+        )
+        .clicked()
+        {
+            app.search.clear();
+        }
+    } else if ids.is_empty() {
+        if action(
+            ui,
+            "import",
+            btn(0.0, 184.0),
+            "Добавить файлы",
+            true,
+            icons::plus,
+        )
+        .clicked()
+        {
+            app.workers.send(Job::PickFiles(app.import_target()));
+        }
+        if action(
+            ui,
+            "cloud",
+            btn(195.0, 151.0),
+            "SoundCloud",
+            false,
+            icons::cloud,
+        )
+        .clicked()
+        {
+            app.sc_win.open = true;
+        }
+    } else {
+        let r = action(ui, "all", btn(0.0, 143.0), "Играть всё", true, icons::play);
+        app.probe("play_all", r.rect);
+        if r.clicked() {
+            app.play_from(ids.to_vec(), 0);
+        }
+        let r = action(ui, "mix", btn(154.0, 40.0), "", false, icons::shuffle)
+            .on_hover_text("Слушать вперемешку");
+        if r.clicked() {
+            if !app.lib.settings.shuffle {
+                app.toggle_shuffle();
+            }
+            app.play_from(ids.to_vec(), crate::app::random_index(ids.len()));
         }
     }
-    let _ = bolt.on_hover_text(if track.highlight.is_some() {
-        "Играть только эту часть (H)"
-    } else {
-        "Задать лучшую часть: Shift + перетащить по волне"
-    });
+    if let View::Playlist(id) = app.view {
+        let more = action(
+            ui,
+            "more",
+            btn(if ids.is_empty() { 357.0 } else { 205.0 }, 40.0),
+            "",
+            false,
+            icons::dots,
+        )
+        .on_hover_text("Изменить плейлист");
+        app.probe("rename_btn", more.rect);
+        egui::Popup::menu(&more).show(|ui| playlist_menu(app, ui, id, &title));
+    }
 }
 
-fn track_list(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
+fn content(app: &mut App, ui: &mut egui::Ui) {
+    let mut ids = app.view_track_ids();
+    banner(app, ui, &ids);
+    if app.lib.tracks.is_empty() {
+        empty_state(ui);
+        return;
+    }
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.text(
+        r.left_center() + Vec2::new(6.0, 0.0),
+        Align2::LEFT_CENTER,
+        "Треки",
+        bold(21.0),
+        TEXT,
+    );
+    let search = Rect::from_min_size(
+        r.right_center() - Vec2::new(284.0, 18.0),
+        Vec2::new(284.0, 36.0),
+    );
+    glass(&p, search, 18, white(14));
+    icons::search(
+        &p,
+        Rect::from_center_size(
+            search.left_center() + Vec2::new(20.0, 0.0),
+            Vec2::splat(17.0),
+        ),
+        TEXT_DIM,
+    );
+    let edit = ui.place(
+        search.shrink2(Vec2::new(36.0, 4.0)),
+        egui::TextEdit::singleline(&mut app.search)
+            .frame(egui::Frame::NONE)
+            .hint_text("Поиск по трекам")
+            .desired_width(210.0),
+    );
+    app.probe("search", edit.rect);
+    if edit.changed() {
+        ids = app.view_track_ids();
+    }
+    if !app.search.is_empty() {
+        let clear = Rect::from_center_size(
+            search.right_center() - Vec2::new(20.0, 0.0),
+            Vec2::splat(24.0),
+        );
+        icons::close(&p, clear.shrink(5.0), TEXT);
+        app.probe("search_clear", clear);
+        if ui
+            .interact(clear, ui.scope_id().with("clear"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            app.search.clear();
+            ids = app.view_track_ids();
+        }
+    }
+    if ids.is_empty() {
+        ui.add_space(26.0);
+        ui.vertical_centered(|ui| {
+            let text = match app.view {
+                _ if !app.search.is_empty() => "Ничего не найдено. Попробуйте другой запрос.",
+                View::Favorites => "Чтобы добавить трек в избранное, нажмите на сердце.",
+                _ => "Откройте меню трека в библиотеке и выберите «Добавить в плейлист».",
+            };
+            ui.label(egui::RichText::new(text).color(TEXT_DIM));
+        });
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    let p = ui.painter_at(head);
+    for (x, label) in [
+        (23.0, "#"),
+        (96.0, "Название"),
+        (head.width() * 0.49, "Исполнитель"),
+        (head.width() - 161.0, "Время"),
+    ] {
+        p.text(
+            head.left_center() + Vec2::new(x, -3.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.0),
+            TEXT_FAINT,
+        );
+    }
+    p.line_segment(
+        [head.left_bottom(), head.right_bottom()],
+        Stroke::new(1.0, white(22)),
+    );
+    ui.add_space(3.0);
     egui::ScrollArea::vertical()
+        .id_salt((format!("{:?}", app.view), &app.search))
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for (i, &id) in ids.iter().enumerate() {
-                track_row(app, ui, id, i, ids);
+        .show_rows(ui, 54.0, ids.len(), |ui, range| {
+            for i in range {
+                track_row(app, ui, ids[i], i, &ids);
             }
         });
 }
 
 fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[u64]) {
-    let Some(track) = app.lib.track(id).cloned() else {
-        return;
-    };
-    let h = 46.0;
+    let Some(t) = app.lib.track(id) else { return };
+    let (title, artist, duration, hl, rep_n) = (
+        t.title.clone(),
+        t.artist.clone(),
+        t.duration,
+        t.highlight,
+        t.repeat_count(),
+    );
     let is_playing = app.now_playing == Some(id);
-    let is_paused = app
-        .engine
-        .as_ref()
-        .map(|e| e.paused())
-        .unwrap_or(true);
-    let selected = app.sel == Some(id);
-    let loading = app.loading.get(&id).cloned();
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
+    let (rect, mut resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
     let p = ui.painter_at(rect);
-    let hov = resp.hovered();
     if is_playing {
-        p.add(Shape::rect_filled(
+        glass(
+            &p,
             rect,
-            CornerRadius::same(9),
-            Color32::from_rgba_premultiplied(139, 92, 246, 22),
-        ));
-        p.add(Shape::rect_filled(
-            Rect::from_min_size(rect.left_top(), Vec2::new(3.0, h)),
-            CornerRadius::same(2),
-            ACCENT,
-        ));
-    } else if selected || hov {
-        p.add(Shape::rect_filled(rect, CornerRadius::same(9), SURFACE_2));
+            14,
+            Color32::from_rgba_unmultiplied(158, 105, 254, 58),
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, 14, white(13));
     }
-
-    // Левый слот (номер / play / эквалайзер)
-    let left = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, (h - 18.0) / 2.0), Vec2::splat(18.0));
+    let slot = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(19.0));
+    let is_paused = app.engine.as_ref().is_none_or(|e| e.paused());
     if is_playing && !is_paused {
-        let t = ui.input(|i| i.time);
-        icons::eq_bars(&p, left, ACCENT_BRIGHT, t);
-    } else if hov {
-        icons::play(&p, left.shrink(2.0), TEXT);
+        icons::eq_bars(&p, slot, ACCENT_BRIGHT, ui.input(|i| i.time));
+    } else if resp.hovered() || is_playing {
+        icons::play(&p, slot, if is_playing { ACCENT_BRIGHT } else { TEXT });
     } else {
         p.text(
-            left.center(),
+            slot.center(),
             Align2::CENTER_CENTER,
-            format!("{}", idx + 1),
-            FontId::proportional(12.0),
+            (idx + 1).to_string(),
+            FontId::proportional(13.0),
             TEXT_FAINT,
         );
     }
-
-    // Обложка трека (32×32) слева от названия
-    let art_r = Rect::from_min_size(rect.left_top() + Vec2::new(34.0, (h - 32.0) / 2.0), Vec2::splat(32.0));
-    {
-        let ctx = ui.ctx().clone();
-        let tex = app.artwork_tex(&ctx, id);
-        match tex {
-            Some(t) => {
-                egui::Image::from_texture(&t).corner_radius(7).paint_at(ui, art_r);
-            }
-            None => {
-                v_gradient(&p, art_r, SURFACE_3, BG_2);
-                icons::music_note(&p, art_r.shrink(9.0), TEXT_FAINT);
-            }
-        }
-    }
-
-    // Название / артист
-    let t_x = rect.left() + 74.0;
-    let right_zone = 240.0;
-    let t_w = (rect.width() - 74.0 - right_zone).max(60.0);
+    cover(
+        app,
+        ui,
+        id,
+        Rect::from_center_size(rect.left_center() + Vec2::new(64.0, 0.0), Vec2::splat(40.0)),
+    );
+    let artist_x = rect.width() * 0.49;
     draw_truncated(
         &p,
-        Pos2::new(t_x, rect.top() + 7.0),
-        Align2::LEFT_TOP,
-        &track.title,
-        FontId::proportional(14.0),
+        rect.left_center() + Vec2::new(96.0, 0.0),
+        Align2::LEFT_CENTER,
+        &title,
+        bold(14.0),
         if is_playing { ACCENT_BRIGHT } else { TEXT },
-        t_w,
+        artist_x - 120.0,
     );
-    let sub = match &loading {
-        Some(l) => format!("{}…", l.stage),
-        None => {
-            if track.artist.is_empty() {
+    let sub = app
+        .loading
+        .get(&id)
+        .map(|l| format!("{}…", l.stage))
+        .unwrap_or_else(|| {
+            if artist.is_empty() {
                 "Неизвестный исполнитель".to_string()
             } else {
-                track.artist.clone()
+                artist
             }
-        }
-    };
+        });
     draw_truncated(
         &p,
-        Pos2::new(t_x, rect.top() + 25.0),
-        Align2::LEFT_TOP,
+        rect.left_center() + Vec2::new(artist_x, 0.0),
+        Align2::LEFT_CENTER,
         &sub,
-        FontId::proportional(11.5),
-        if loading.is_some() {
-            ACCENT_BRIGHT
-        } else if is_playing {
-            crate::theme::TEXT
-        } else {
-            TEXT_DIM
-        },
-        t_w,
+        FontId::proportional(14.0),
+        TEXT_DIM,
+        rect.width() - artist_x - 242.0,
     );
-
-    // ⚡-индикатор: только если пользователь задал часть
-    if track.highlight.is_some() {
-        let b_r = Rect::from_min_size(
-            Pos2::new(rect.right() - 216.0, rect.top() + (h - 14.0) / 2.0),
-            Vec2::splat(14.0),
+    if let Some((a, b)) = hl {
+        let bolt = Rect::from_center_size(
+            rect.right_center() - Vec2::new(228.0, 0.0),
+            Vec2::splat(19.0),
         );
-        icons::bolt(
-            &p,
-            b_r,
-            if app.lib.settings.play_hl_only { ACCENT_BRIGHT } else { TEXT_FAINT },
-        );
+        icons::bolt(&p, bolt, ACCENT_BRIGHT);
+        let toggle = ui
+            .interact(bolt, ui.scope_id().with(("hl", id)), Sense::click())
+            .on_hover_text(format!("Фрагмент {}–{}", fmt_time(a), fmt_time(b)));
+        if is_playing {
+            app.probe("card_hl", bolt);
+        }
+        if toggle.clicked() {
+            if !is_playing {
+                app.play_from(view_ids.to_vec(), idx);
+                if !app.lib.settings.play_hl_only {
+                    app.toggle_hl_playback();
+                }
+            } else {
+                app.toggle_hl_playback();
+            }
+        }
     }
-
-    // Длительность
     p.text(
-        Pos2::new(rect.right() - 168.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        fmt_time(track.duration),
-        FontId::monospace(11.5),
-        if is_playing { TEXT } else { TEXT_DIM },
+        rect.right_center() - Vec2::new(142.0, 0.0),
+        Align2::CENTER_CENTER,
+        if duration > 0.0 {
+            fmt_time(duration)
+        } else {
+            "—".into()
+        },
+        FontId::proportional(13.0),
+        TEXT_DIM,
     );
-
-    // Бейдж локальных повторов: ×N (клик циклично 1→2→3→5→10)
-    let rep_n = track.repeat_count();
-    let rep_r = Rect::from_min_size(
-        Pos2::new(rect.right() - 142.0, rect.top() + (h - 22.0) / 2.0),
-        Vec2::new(24.0, 22.0),
+    let rep_r = Rect::from_center_size(
+        rect.right_center() - Vec2::new(196.0, 0.0),
+        Vec2::new(30.0, 23.0),
     );
     let rep = ui
         .interact(rep_r, ui.scope_id().with(("rep", id)), Sense::click())
@@ -740,8 +874,17 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
         app.probe(&format!("row{}_rep", idx + 1), rep_r);
     }
     if rep_n > 1 {
-        p.add(Shape::rect_filled(rep_r, CornerRadius::same(11), ACCENT_DEEP));
-        p.rect_stroke(rep_r, CornerRadius::same(11), Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+        p.add(Shape::rect_filled(
+            rep_r,
+            CornerRadius::same(11),
+            ACCENT_DEEP,
+        ));
+        p.rect_stroke(
+            rep_r,
+            CornerRadius::same(11),
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Middle,
+        );
         p.text(
             rep_r.center(),
             Align2::CENTER_CENTER,
@@ -750,10 +893,21 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
             ACCENT_BRIGHT,
         );
     } else if rep.hovered() {
-        p.rect_stroke(rep_r, CornerRadius::same(11), Stroke::new(1.0, TEXT_DIM), egui::StrokeKind::Middle);
-        p.text(rep_r.center(), Align2::CENTER_CENTER, "×1", FontId::proportional(10.5), TEXT_DIM);
-    } else {
-        p.text(rep_r.center(), Align2::CENTER_CENTER, "×1", FontId::proportional(10.5), TEXT_FAINT);
+        p.rect_stroke(
+            rep_r,
+            CornerRadius::same(11),
+            Stroke::new(1.0, TEXT_DIM),
+            egui::StrokeKind::Middle,
+        );
+        p.text(
+            rep_r.center(),
+            Align2::CENTER_CENTER,
+            "×1",
+            FontId::proportional(10.5),
+            TEXT_DIM,
+        );
+    } else if resp.hovered() {
+        icons::repeat(&p, rep_r.shrink(5.0), TEXT_FAINT, false);
     }
     if rep.clicked() {
         app.cycle_track_repeat(id);
@@ -763,8 +917,8 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
     // ♥ — interact() по точному прямоугольнику (без лишних виджетов)
     let fav = app.lib.is_favorite(id);
     let heart_r = Rect::from_min_size(
-        Pos2::new(rect.right() - 58.0, rect.top() + (h - 20.0) / 2.0),
-        Vec2::splat(20.0),
+        Pos2::new(rect.right() - 90.0, rect.center().y - 12.0),
+        Vec2::splat(24.0),
     );
     let heart = ui
         .interact(heart_r, ui.scope_id().with(("heart", id)), Sense::click())
@@ -787,11 +941,15 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
     if heart.clicked() {
         app.lib.toggle_favorite(id);
     }
-    let _ = heart.on_hover_text(if fav { "Убрать из избранного" } else { "В избранное" });
+    let _ = heart.on_hover_text(if fav {
+        "Убрать из избранного"
+    } else {
+        "В избранное"
+    });
 
     // ⋯ меню
     let menu_r = Rect::from_min_size(
-        Pos2::new(rect.right() - 32.0, rect.top() + (h - 26.0) / 2.0),
+        Pos2::new(rect.right() - 43.0, rect.center().y - 13.0),
         Vec2::splat(26.0),
     );
     let menu = ui
@@ -802,10 +960,10 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
     }
     icons::dots(
         &p,
-        menu_r.shrink(6.0),
+        menu_r.shrink(3.0),
         if menu.hovered() { TEXT } else { TEXT_FAINT },
     );
-    menu.context_menu(|ui| {
+    egui::Popup::menu(&menu).show(|ui| {
         row_menu(app, ui, id, view_ids, idx);
     });
 
@@ -828,15 +986,28 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
 }
 
 fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: usize) {
-    let title = app.lib.track(id).map(|t| t.title.clone()).unwrap_or_default();
-    if ui.button("▶  Играть").clicked() {
+    ui.set_max_width(320.0);
+    if ui.button("Играть").clicked() {
         app.play_from(view_ids.to_vec(), idx);
         ui.close();
         return;
     }
+    if ui
+        .button(format!(
+            "Повторы подряд   ×{}",
+            app.lib.track(id).map_or(1, |t| t.repeat_count())
+        ))
+        .clicked()
+    {
+        app.cycle_track_repeat(id);
+    }
     let fav = app.lib.is_favorite(id);
     if ui
-        .button(if fav { "Убрать из избранного" } else { "В избранное" })
+        .button(if fav {
+            "Убрать из избранного"
+        } else {
+            "В избранное"
+        })
         .clicked()
     {
         app.lib.toggle_favorite(id);
@@ -893,10 +1064,7 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
             }
         }
         if ui.button("＋  Новый плейлист").clicked() {
-            let pid = app.lib.add_playlist(format!("Плейлист {}", app.lib.playlists.len()));
-            if let Some(p) = app.lib.playlist_mut(pid) {
-                p.track_ids.push(id);
-            }
+            new_playlist(app, Some(id));
             ui.close();
         }
     });
@@ -921,6 +1089,7 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
                 if ui.button("Убрать лучшую часть").clicked() {
                     if let Some(t) = app.lib.track_mut(id) {
                         t.highlight = None;
+                        app.refresh_range();
                     }
                     app.lib.mark_dirty();
                     ui.close();
@@ -937,61 +1106,45 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
         }
     }
     if ui
-        .button(egui::RichText::new(format!("Убрать «{title}» из библиотеки")).color(DANGER))
+        .button(egui::RichText::new("Убрать из библиотеки").color(DANGER))
         .clicked()
     {
-        app.lib.remove_track(id);
-        app.queue.retain(|&i| i != id);
-        if let Some(qp) = app.qpos {
-            app.qpos = app.queue.iter().position(|&i| i == app.now_playing.unwrap_or(0));
-            let _ = qp;
-        }
-        if app.now_playing == Some(id) {
-            if let Some(e) = &mut app.engine {
-                e.stop();
-            }
-            app.now_playing = None;
-        }
-        app.audio_cache.remove(&id);
-        app.sel = None;
+        app.remove_track(id);
         ui.close();
     }
 }
 
-fn empty_state(app: &mut App, ui: &mut egui::Ui) {
-    ui.add_space(60.0);
-    ui.vertical_centered(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(110.0), Sense::hover());
-        let p = ui.painter_at(rect);
-        glow(&p, rect.center(), 70.0, ACCENT, 4);
-        p.add(Shape::circle_filled(rect.center(), 52.0, SURFACE_2));
-        icons::music_note(&p, Rect::from_center_size(rect.center(), Vec2::splat(48.0)), ACCENT_BRIGHT);
-        ui.add_space(18.0);
-        ui.label(egui::RichText::new("Библиотека пуста").size(20.0).strong().color(TEXT));
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Перетащите аудиофайлы прямо в окно")
-                .size(14.0)
-                .color(TEXT_DIM),
-        );
-        ui.label(
-            egui::RichText::new("или добавьте треки и плейлисты из SoundCloud")
-                .size(14.0)
-                .color(TEXT_DIM),
-        );
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            let r = accent_button(ui, "Файлы с диска…", false);
-            if r.clicked() {
-                app.workers.send(Job::PickFiles);
-            }
-            ui.add_space(8.0);
-            let r = accent_button(ui, "Из SoundCloud…", false);
-            if r.clicked() {
-                app.sc_win.open = true;
-            }
-        });
-    });
+fn empty_state(ui: &mut egui::Ui) {
+    let mut r = ui.available_rect_before_wrap();
+    r.min.y += 15.0;
+    glass(ui.painter(), r, 22, white(7));
+    let c = r.center() - Vec2::new(0.0, 35.0);
+    glow(ui.painter(), c, 65.0, ACCENT, 12);
+    glass(
+        ui.painter(),
+        Rect::from_center_size(c, Vec2::splat(68.0)),
+        34,
+        white(15),
+    );
+    icons::folder(
+        ui.painter(),
+        Rect::from_center_size(c, Vec2::splat(33.0)),
+        ACCENT_BRIGHT,
+    );
+    ui.painter().text(
+        c + Vec2::new(0.0, 65.0),
+        Align2::CENTER_CENTER,
+        "Перетащите музыку сюда",
+        bold(19.0),
+        TEXT,
+    );
+    ui.painter().text(
+        c + Vec2::new(0.0, 96.0),
+        Align2::CENTER_CENTER,
+        "Аудиофайлы или папки с треками",
+        FontId::proportional(14.0),
+        TEXT_DIM,
+    );
 }
 
 fn dnd_overlay(ui: &mut egui::Ui) {
@@ -1000,9 +1153,14 @@ fn dnd_overlay(ui: &mut egui::Ui) {
     p.add(Shape::rect_filled(
         rect,
         egui::CornerRadius::ZERO,
-        Color32::from_rgba_premultiplied(139, 92, 246, 30),
+        Color32::from_rgba_unmultiplied(139, 92, 246, 30),
     ));
-    p.rect_stroke(rect.shrink(6.0), 14, Stroke::new(2.0, ACCENT), egui::StrokeKind::Middle);
+    p.rect_stroke(
+        rect.shrink(6.0),
+        14,
+        Stroke::new(2.0, ACCENT),
+        egui::StrokeKind::Middle,
+    );
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1044,7 +1202,11 @@ pub fn sc_window(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().color(ACCENT));
-                    ui.label(egui::RichText::new(format!("{b}…")).color(TEXT_DIM).size(13.0));
+                    ui.label(
+                        egui::RichText::new(format!("{b}…"))
+                            .color(TEXT_DIM)
+                            .size(13.0),
+                    );
                 });
             }
             if let Some(e) = app.sc_win.error.clone() {
@@ -1064,7 +1226,11 @@ pub fn sc_window(app: &mut App, ctx: &egui::Context) {
                 Some(ScResults::Search(items)) => {
                     let n = items.len();
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(format!("Найдено: {n}")).size(12.0).color(TEXT_FAINT));
+                    ui.label(
+                        egui::RichText::new(format!("Найдено: {n}"))
+                            .size(12.0)
+                            .color(TEXT_FAINT),
+                    );
                     egui::ScrollArea::vertical()
                         .max_height(380.0)
                         .auto_shrink([false, false])
@@ -1117,7 +1283,7 @@ pub fn sc_window(app: &mut App, ctx: &egui::Context) {
             }
             app.sc_win.results = results;
         });
-    if !open {
+    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.sc_win.open = false;
     }
     if action == Some(0) {
@@ -1154,13 +1320,12 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
     // обложка
     let art_r = Rect::from_min_size(rect.left_top() + Vec2::new(6.0, 7.0), Vec2::splat(36.0));
     let ctx = ui.ctx().clone();
-    let tex = t
-        .artwork_url
-        .as_deref()
-        .and_then(|u| app.url_tex(&ctx, u));
+    let tex = t.artwork_url.as_deref().and_then(|u| app.url_tex(&ctx, u));
     match tex {
         Some(tex) => {
-            egui::Image::from_texture(&tex).corner_radius(8).paint_at(ui, art_r);
+            egui::Image::from_texture(&tex)
+                .corner_radius(8)
+                .paint_at(ui, art_r);
         }
         None => {
             p.add(Shape::rect_filled(art_r, CornerRadius::same(8), SURFACE_3));
@@ -1189,11 +1354,20 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
         Pos2::new(rect.right() - 130.0, rect.center().y),
         Align2::RIGHT_CENTER,
         fmt_time(t.duration_secs()),
-        FontId::monospace(11.0),
+        FontId::proportional(12.0),
         TEXT_DIM,
     );
     // кнопка
-    let already = app.lib.sc_track(t.id).is_some();
+    let already = app
+        .lib
+        .sc_track(t.id)
+        .is_some_and(|track| match app.import_target() {
+            None => true,
+            Some(pid) => app
+                .lib
+                .playlist(pid)
+                .is_some_and(|p| p.track_ids.contains(&track.id)),
+        });
     let btn_r = Rect::from_min_size(
         Pos2::new(rect.right() - 118.0, rect.top() + (h - 28.0) / 2.0),
         Vec2::new(108.0, 28.0),
@@ -1206,7 +1380,7 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
         p.text(
             btn_r.center(),
             Align2::CENTER_CENTER,
-            "✓  В библиотеке",
+            "Добавлено",
             FontId::proportional(11.5),
             TEXT_FAINT,
         );
@@ -1215,7 +1389,11 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
         p.add(Shape::rect_filled(
             btn_r,
             CornerRadius::same(14),
-            if hov { ACCENT } else { Color32::from_rgba_premultiplied(139, 92, 246, 40) },
+            if hov {
+                ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(139, 92, 246, 40)
+            },
         ));
         icons::plus(
             &p,
@@ -1232,7 +1410,21 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
         if btn.clicked() {
             let id = app.add_sc_track(t);
             if id != 0 {
+                if let Some(pid) = app.import_target() {
+                    if pid == FAVORITES_ID {
+                        app.lib.favorites_mut();
+                    }
+                    if let Some(p) = app.lib.playlist_mut(pid) {
+                        if !p.track_ids.contains(&id) {
+                            p.track_ids.push(id);
+                            app.lib.mark_dirty();
+                        }
+                    }
+                }
+                app.search.clear();
                 app.toast(format!("Добавлено: {}", t.title()), false);
+            } else {
+                app.toast("У трека нет доступной ссылки", true);
             }
         }
     }
@@ -1276,14 +1468,16 @@ pub fn queue_window(app: &mut App, ctx: &egui::Context) {
                             };
                             let cur = qpos == Some(i);
                             let h = 40.0;
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), h),
+                                Sense::click(),
+                            );
                             let p = ui.painter_at(rect);
                             if cur {
                                 p.add(Shape::rect_filled(
                                     rect,
                                     CornerRadius::same(8),
-                                    Color32::from_rgba_premultiplied(139, 92, 246, 26),
+                                    Color32::from_rgba_unmultiplied(139, 92, 246, 26),
                                 ));
                             } else if resp.hovered() {
                                 p.add(Shape::rect_filled(rect, CornerRadius::same(8), SURFACE_2));
@@ -1292,7 +1486,10 @@ pub fn queue_window(app: &mut App, ctx: &egui::Context) {
                                 let t = ui.input(|i| i.time);
                                 icons::eq_bars(
                                     &p,
-                                    Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 11.0), Vec2::new(16.0, 18.0)),
+                                    Rect::from_min_size(
+                                        rect.left_top() + Vec2::new(10.0, 11.0),
+                                        Vec2::new(16.0, 18.0),
+                                    ),
                                     ACCENT_BRIGHT,
                                     t,
                                 );
@@ -1318,7 +1515,11 @@ pub fn queue_window(app: &mut App, ctx: &egui::Context) {
                                 &p,
                                 Pos2::new(rect.left() + 36.0, rect.top() + 21.0),
                                 Align2::LEFT_TOP,
-                if track.artist.is_empty() { "—" } else { &track.artist },
+                                if track.artist.is_empty() {
+                                    "—"
+                                } else {
+                                    &track.artist
+                                },
                                 FontId::proportional(11.0),
                                 TEXT_DIM,
                                 rect.width() - 130.0,
@@ -1338,7 +1539,7 @@ pub fn queue_window(app: &mut App, ctx: &egui::Context) {
                     });
             }
         });
-    app.queue_win = open;
+    app.queue_win = open && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if let Some(i) = jump {
         app.qpos = Some(i);
         let id = app.queue[i];
@@ -1386,4 +1587,20 @@ pub fn toasts(app: &App, ctx: &egui::Context) {
                 );
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn russian_count_labels() {
+        for (n, title) in [
+            (0, "0 треков"),
+            (11, "11 треков"),
+            (21, "21 трек"),
+            (24, "24 трека"),
+            (113, "113 треков"),
+        ] {
+            assert_eq!(super::count_label(n), title);
+        }
+    }
 }

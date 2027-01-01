@@ -2,8 +2,7 @@
 //!
 //! Windows/macOS: иконка в трее (крейт `tray-icon`) с меню
 //! «Показать / Выход»; клик по иконке возвращает окно.
-//! Linux: иконке трея нужен GTK — здесь окно просто скрывается,
-//! а вернуть его можно повторным запуском приложения (single-instance).
+//! Linux: без значка трея закрываем приложение.
 //!
 //! Важно: когда окно скрыто, цикл отрисовки egui спит. Поэтому все
 //! внешние события (клик по трею, повторный запуск .exe) обрабатываются
@@ -155,30 +154,26 @@ fn create_impl(rgba: &[u8], w: u32, h: u32, ctx: &egui::Context) -> Option<Tray>
 }
 
 // ------------------------------------------------------------------
-// Linux — трей без GTK: окно скрывается, возвращается повторным запуском
-// ------------------------------------------------------------------
-#[cfg(target_os = "linux")]
-fn create_impl(_icon_rgba: &[u8], _w: u32, _h: u32, _ctx: &egui::Context) -> Option<Tray> {
-    use std::sync::mpsc;
-
-    let (_tx, rx) = mpsc::channel::<TrayAction>();
-    Some(Tray { pending: rx })
+// Без работающего трея скрывать окно нельзя.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn create_impl(_: &[u8], _: u32, _: u32, _: &egui::Context) -> Option<Tray> {
+    None
 }
 
-// ------------------------------------------------------------------
 // Single-instance
 // ------------------------------------------------------------------
 
-const LOCK_DIR: &str = "purpleplay";
-
+fn instance_dir() -> std::path::PathBuf {
+    let path = crate::library::Paths::new().data;
+    let _ = std::fs::create_dir_all(&path);
+    path
+}
 fn show_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(LOCK_DIR).join("show")
+    instance_dir().join("show")
 }
 
 /// Попросить уже запущенный экземпляр показать окно.
 fn signal_existing_instance() {
-    let dir = std::env::temp_dir().join(LOCK_DIR);
-    let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(show_path(), b"1");
 }
 
@@ -195,7 +190,9 @@ mod win_mutex {
     /// при завершении, в том числе при kill). Никаких «протухших» файлов
     /// блокировки и гонок с heartbeat нет.
     pub fn acquire() -> bool {
-        let name: Vec<u16> = "Local\\PurplePlay_SingleInstance\0".encode_utf16().collect();
+        let name: Vec<u16> = "Local\\PurplePlay_SingleInstance\0"
+            .encode_utf16()
+            .collect();
         let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if h.is_null() {
             return true; // не удалось создать — не мешаем запуску
@@ -229,58 +226,28 @@ pub fn try_take_single_instance() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn lock_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(LOCK_DIR).join("instance.lock")
-}
-
-/// Жив ли владелец lock: heartbeat-файл обновляется фоновым потоком;
-/// протух (30 c без обновлений) — владелец мёртв/завершился.
-#[cfg(not(target_os = "windows"))]
-fn lock_alive(p: &std::path::Path) -> bool {
-    match std::fs::metadata(p).and_then(|m| m.modified()) {
-        Ok(t) => t.elapsed().map(|e| e.as_secs() < 30).unwrap_or(false),
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn write_lock() {
-    use std::io::Write;
-
-    if let Ok(mut f) = std::fs::File::create(lock_path()) {
-        let _ = writeln!(f, "{}", std::process::id());
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
 pub fn try_take_single_instance() -> bool {
-    let lock = lock_path();
-
-    if lock.exists() && lock_alive(&lock) {
-        // живой экземпляр уже работает — просим его показать окно
-        signal_existing_instance();
-        return false;
+    // ОС снимает блокировку и при аварийном завершении процесса.
+    static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(instance_dir().join("instance.lock"))
+    else {
+        return true;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = LOCK.set(file);
+            true
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            signal_existing_instance();
+            false
+        }
+        Err(_) => true,
     }
-    // мы первые (или прошлый владелец мёртв) — забираем lock
-    write_lock();
-    // Heartbeat в фоне, а не в кадре UI: скрытое окно не перерисовывается,
-    // и раньше lock «протухал» через 30 секунд простоя в трее.
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        write_lock();
-    });
-    true
 }
-
-/// Освободить single-instance lock при штатном выходе.
-#[cfg(not(target_os = "windows"))]
-pub fn release_single_instance() {
-    let _ = std::fs::remove_file(lock_path());
-}
-
-/// На Windows мьютекс освобождает сама ОС при завершении процесса.
-#[cfg(target_os = "windows")]
-pub fn release_single_instance() {}
 
 /// Фоновый наблюдатель за запросом «показать окно» от второго экземпляра.
 ///
@@ -288,9 +255,9 @@ pub fn release_single_instance() {}
 /// восстанавливается, даже если сейчас ничего не проигрывается и UI спит.
 pub fn spawn_restore_watcher(ctx: &egui::Context) {
     let ctx = ctx.clone();
+    let p = show_path();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let p = show_path();
         if p.exists() {
             let _ = std::fs::remove_file(&p);
             show_window(&ctx);

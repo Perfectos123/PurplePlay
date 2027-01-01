@@ -9,12 +9,12 @@ pub fn peaks(samples: &[f32], channels: usize, n: usize) -> Vec<f32> {
     if frames == 0 {
         return vec![];
     }
-    let n = n.max(64);
+    let n = n.max(64).min(frames);
     let mut peaks = vec![0f32; n];
-    let bucket = (frames + n - 1) / n;
+
     for (i, p) in peaks.iter_mut().enumerate() {
-        let s = i * bucket;
-        let e = (s + bucket).min(frames);
+        let s = i * frames / n;
+        let e = (i + 1) * frames / n;
         let mut m = 0f32;
         for j in s..e {
             // максимум по всем каналам кадра
@@ -33,7 +33,9 @@ pub fn peaks(samples: &[f32], channels: usize, n: usize) -> Vec<f32> {
     }
     let max = peaks.iter().cloned().fold(0f32, f32::max).max(1e-6);
     // sqrt — перцептуальное выравнивание, чтобы тихие места не «пропадали».
-    peaks.iter_mut().for_each(|p| *p = (*p / max).sqrt().min(1.0));
+    peaks
+        .iter_mut()
+        .for_each(|p| *p = (*p / max).sqrt().min(1.0));
     peaks
 }
 

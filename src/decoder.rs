@@ -17,6 +17,7 @@ pub struct DecodedAudio {
     pub sample_rate: u32,
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub cover: Option<Vec<u8>>,
 }
 
 impl DecodedAudio {
@@ -37,8 +38,13 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
         hint.with_extension(&ext.to_ascii_lowercase());
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| format!("формат не распознан: {e}"))?;
 
     let mut format = probed.format;
@@ -61,7 +67,8 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(_) => break, // конец потока или неисправимая ошибка — берём что есть
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("ошибка чтения: {e}")),
         };
         if packet.track_id() != track_id {
             continue;
@@ -75,11 +82,19 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
                     got_spec = true;
                 }
                 let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+
+                if decoded.spec().rate != sample_rate || decoded.spec().channels.count() != channels
+                {
+                    return Err("внутри файла меняется формат аудио".into());
+                }
                 sb.copy_interleaved_ref(decoded);
+                samples
+                    .try_reserve(sb.len())
+                    .map_err(|_| "недостаточно памяти для трека")?;
                 samples.extend_from_slice(sb.samples());
             }
             Err(SymError::DecodeError(_)) => continue, // битый пакет — пропускаем
-            Err(_) => break,
+            Err(e) => return Err(format!("ошибка декодирования: {e}")),
         }
     }
 
@@ -90,9 +105,23 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
     // Теги (title/artist) — для локальных файлов.
     let mut title = None;
     let mut artist = None;
-    if let Some(rev) = format.metadata().current() {
-        let mut t = None;
-        let mut a = None;
+    let mut cover = None;
+    let container = format.metadata();
+    let external = probed.metadata.get();
+    for rev in [
+        container.current(),
+        external.as_ref().and_then(|m| m.current()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if cover.is_none() {
+            cover = rev
+                .visuals()
+                .iter()
+                .find(|img| img.data.len() <= 12 * 1024 * 1024)
+                .map(|img| img.data.to_vec());
+        }
         use symphonia::core::meta::StandardTagKey;
         for tag in rev.tags() {
             let v = match &tag.value {
@@ -110,13 +139,11 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
             ) || key_str == "artist"
                 || key_str == "albumartist";
             if is_title {
-                t = Some(v);
+                title = Some(v);
             } else if is_artist {
-                a = a.or(Some(v));
+                artist = artist.or(Some(v));
             }
         }
-        title = t;
-        artist = a;
     }
 
     Ok(DecodedAudio {
@@ -125,5 +152,6 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
         sample_rate,
         title,
         artist,
+        cover,
     })
 }

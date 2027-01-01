@@ -7,7 +7,7 @@
 //!   • клик/перетаскивание — перемотка.
 
 use crate::theme::*;
-use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
 impl Default for WaveOut {
     fn default() -> Self {
@@ -43,6 +43,7 @@ pub struct WaveOut {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DragMode {
     None,
+    Seek,
     /// Перетаскивание границы части.
     HlStart,
     HlEnd,
@@ -55,6 +56,7 @@ pub struct WaveDrag {
     pub mode: DragMode,
     /// Начало выделения при Shift+перетаскивании (сек).
     pub anchor: Option<f32>,
+    pub preview: Option<(f32, f32)>,
 }
 
 impl WaveDrag {
@@ -62,6 +64,7 @@ impl WaveDrag {
         Self {
             mode: DragMode::None,
             anchor: None,
+            preview: None,
         }
     }
 }
@@ -85,13 +88,11 @@ pub fn show(
     menu_pos: &mut Option<f32>,
 ) -> WaveOut {
     let mut out = WaveOut::default();
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(width.max(10.0), height),
-        Sense::click_and_drag(),
-    );
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(10.0), height), Sense::click_and_drag());
     out.rect = rect;
     let p = ui.painter_at(rect);
-    p.add(Shape::rect_filled(rect, CornerRadius::same(8), SURFACE));
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     if duration <= 0.05 {
         return out;
@@ -131,7 +132,7 @@ pub fn show(
     }
 
     // --- Область «лучшей части» ---
-    let mut hl = highlight;
+    let mut hl = drag.preview.or(highlight);
     if let Some((s, e)) = hl {
         if e > s + 0.2 {
             let x0 = to_x(s);
@@ -142,8 +143,14 @@ pub fn show(
                 HL_FILL,
             ));
             let st = Stroke::new(1.5, ACCENT_BRIGHT);
-            p.line_segment([Pos2::new(x0, inner.top()), Pos2::new(x0, inner.bottom())], st);
-            p.line_segment([Pos2::new(x1, inner.top()), Pos2::new(x1, inner.bottom())], st);
+            p.line_segment(
+                [Pos2::new(x0, inner.top()), Pos2::new(x0, inner.bottom())],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(x1, inner.top()), Pos2::new(x1, inner.bottom())],
+                st,
+            );
             // «ручки» — маркеры, за которые можно тянуть
             for hx in [x0, x1] {
                 p.add(Shape::rect_filled(
@@ -152,23 +159,6 @@ pub fn show(
                     ACCENT_BRIGHT,
                 ));
             }
-            // ⚡ и время
-            let bolt_r = Rect::from_min_size(Pos2::new(x0 + 6.0, inner.top() + 5.0), Vec2::splat(11.0));
-            crate::icons::bolt(&p, bolt_r, ACCENT_BRIGHT);
-            p.text(
-                Pos2::new(x0 + 20.0, inner.top() + 4.0),
-                Align2::LEFT_TOP,
-                fmt_time(s),
-                FontId::proportional(10.5),
-                TEXT,
-            );
-            p.text(
-                Pos2::new(x1 - 12.0, inner.top() + 4.0),
-                Align2::RIGHT_TOP,
-                fmt_time(e),
-                FontId::proportional(10.5),
-                TEXT,
-            );
         } else {
             hl = None;
         }
@@ -184,16 +174,21 @@ pub fn show(
 
     // --- Взаимодействие ---
     let near = |x: f32, target: f32| (x - target).abs() < 8.0;
-    let pointer_x = resp.interact_pointer_pos().map(|pos| pos.x);
+    let pointer_x = resp
+        .interact_pointer_pos()
+        .or_else(|| resp.hover_pos())
+        .map(|pos| pos.x);
     let shift = ui.input(|i| i.modifiers.shift);
     if let Some(x) = pointer_x {
-        let on_handle = hl.map(|(s, e)| near(x, to_x(s)) || near(x, to_x(e))).unwrap_or(false);
+        let on_handle = hl
+            .map(|(s, e)| near(x, to_x(s)) || near(x, to_x(e)))
+            .unwrap_or(false);
         if on_handle || shift {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
     }
 
-    if resp.dragged() {
+    if resp.dragged_by(egui::PointerButton::Primary) {
         let Some(x) = pointer_x else { return out };
         let t = to_t(x);
         if drag.mode == DragMode::None {
@@ -204,12 +199,13 @@ pub fn show(
                 let origin = ui.input(|i| i.pointer.press_origin()).map(|p| to_t(p.x));
                 drag.anchor = Some(origin.unwrap_or(t));
             } else {
-                drag.mode = match hl {
+                let x = ui.input(|i| i.pointer.press_origin()).map_or(x, |p| p.x);
+                drag.mode = match highlight {
                     Some((s, _)) if near(x, to_x(s)) => DragMode::HlStart,
                     Some((_, e)) if near(x, to_x(e)) => DragMode::HlEnd,
                     _ => {
                         // обычное перетаскивание = перемотка (seek на отпускании)
-                        DragMode::None
+                        DragMode::Seek
                     }
                 };
             }
@@ -231,32 +227,24 @@ pub fn show(
                 let a = drag.anchor.unwrap_or(t);
                 out.highlight_live = Some((a.min(t).max(0.0), a.max(t).min(duration)));
             }
-            DragMode::None => {}
+            DragMode::None | DragMode::Seek => {}
         }
+        drag.preview = out.highlight_live;
     }
 
-    if resp.drag_stopped() {
+    if resp.drag_stopped_by(egui::PointerButton::Primary) {
         match drag.mode {
-            DragMode::HlStart | DragMode::HlEnd => {
-                out.highlight = out.highlight_live.or(hl);
+            DragMode::HlStart | DragMode::HlEnd | DragMode::HlNew => {
+                out.highlight = drag.preview.filter(|(s, e)| e - s >= 1.0);
             }
-            DragMode::HlNew => {
-                // слишком короткое выделение (случайный Shift+клик) игнорируем
-                if let Some((s, e)) = out.highlight_live {
-                    if e - s >= 1.0 {
-                        out.highlight = Some((s, e));
-                    }
-                }
+            DragMode::Seek => {
+                out.seek = pointer_x
+                    .or_else(|| ui.input(|i| i.pointer.latest_pos()).map(|p| p.x))
+                    .map(to_t);
             }
-            DragMode::None => {
-                let x = pointer_x
-                    .or(resp.hover_pos().map(|pos| pos.x))
-                    .unwrap_or(0.0);
-                out.seek = Some(to_t(x));
-            }
+            DragMode::None => {}
         }
-        drag.mode = DragMode::None;
-        drag.anchor = None;
+        *drag = WaveDrag::default();
     }
 
     if resp.clicked() && drag.mode == DragMode::None && !shift {
@@ -307,11 +295,16 @@ pub fn show(
     out.set_end = act.1;
     out.clear = act.2;
 
-    let _ = resp.on_hover_text(if hl.is_some() {
+    let hint = if hl.is_some() {
         "Клик — перемотка · ручки — границы части · ПКМ — меню"
     } else {
         "Клик — перемотка · Shift + перетащить — выделить лучшую часть · ПКМ — меню"
-    });
-
+    };
+    if let Some(x) = pointer_x {
+        let detail = hl
+            .map(|(a, b)| format!("  ·  {} – {}", fmt_time(a), fmt_time(b)))
+            .unwrap_or_default();
+        resp.on_hover_text(format!("{}{detail}\n{hint}", fmt_time(to_t(x))));
+    }
     out
 }

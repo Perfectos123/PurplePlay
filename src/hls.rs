@@ -11,9 +11,7 @@ pub enum TsAudioKind {
 
 pub enum M3u8 {
     /// Master-плейлист: список вариантов (bandwidth, url).
-    Master {
-        variants: Vec<(u64, String)>,
-    },
+    Master { variants: Vec<(u64, String)> },
     /// Media-плейлист: init-сегмент (fMP4) + сегменты.
     Media {
         init: Option<String>,
@@ -376,8 +374,14 @@ mod tests {
             join_url("https://x.io/a/b.m3u8", "s0.ts"),
             "https://x.io/a/s0.ts"
         );
-        assert_eq!(join_url("https://x.io/a/b.m3u8", "/abs"), "https://x.io/abs");
+        assert_eq!(
+            join_url("https://x.io/a/b.m3u8", "/abs"),
+            "https://x.io/abs"
+        );
         assert_eq!(join_url("https://x.io", "r"), "https://x.io/r");
-        assert_eq!(join_url("https://x.io/a/b", "https://y.io/z"), "https://y.io/z");
+        assert_eq!(
+            join_url("https://x.io/a/b", "https://y.io/z"),
+            "https://y.io/z"
+        );
     }
 }

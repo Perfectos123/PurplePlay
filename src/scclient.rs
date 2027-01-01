@@ -127,7 +127,11 @@ impl ScClient {
         self.client_id.as_deref()
     }
 
-    fn api(&self, path: &str, params: &[(&str, String)]) -> Result<reqwest::blocking::Response, ApiErr> {
+    fn api(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<reqwest::blocking::Response, ApiErr> {
         let id = self.client_id.as_deref().ok_or_else(|| ApiErr {
             auth: false,
             msg: "SoundCloud client_id не настроен".into(),
@@ -153,9 +157,9 @@ impl ScClient {
             let body = resp.text().unwrap_or_default();
             let snippet: String = body.chars().take(60).collect();
             let msg = match status.as_u16() {
-                401 | 403 => format!(
-                    "SoundCloud отклонил запрос (client_id недействителен): {snippet}"
-                ),
+                401 | 403 => {
+                    format!("SoundCloud отклонил запрос (client_id недействителен): {snippet}")
+                }
                 404 => format!("не найдено: {snippet}"),
                 429 => "слишком много запросов к SoundCloud — подождите минуту".into(),
                 _ => format!("HTTP {status}: {snippet}"),
@@ -169,15 +173,19 @@ impl ScClient {
     }
 
     /// Запрос с одним повтором: при 401/403 заново добываем client_id.
-    fn api_retry(&mut self, path: &str, params: &[(&str, String)]) -> Result<reqwest::blocking::Response, String> {
+    fn api_retry(
+        &mut self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<reqwest::blocking::Response, String> {
         match self.api(path, params) {
             Ok(r) => Ok(r),
             Err(e) if e.auth => {
                 // client_id протух — получаем свежий и пробуем ещё раз.
                 self.client_id = None;
-                let id = self.discover_client_id().map_err(|d| {
-                    format!("{}; обновление client_id не удалось: {d}", e.msg)
-                })?;
+                let id = self
+                    .discover_client_id()
+                    .map_err(|d| format!("{}; обновление client_id не удалось: {d}", e.msg))?;
                 self.client_id = Some(id);
                 self.api(path, params).map_err(|e2| e2.msg)
             }
@@ -187,11 +195,13 @@ impl ScClient {
 
     /// GET + разбор JSON с внятной ошибкой (включая фрагмент тела, если
     /// ответ оказался не JSON — например, HTML-страницей прокси).
-    fn api_json(&mut self, path: &str, params: &[(&str, String)]) -> Result<serde_json::Value, String> {
+    fn api_json(
+        &mut self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<serde_json::Value, String> {
         let resp = self.api_retry(path, params)?;
-        let text = resp
-            .text()
-            .map_err(|e| format!("чтение ответа: {e}"))?;
+        let text = resp.text().map_err(|e| format!("чтение ответа: {e}"))?;
         serde_json::from_str(&text).map_err(|e| {
             let snippet: String = text.chars().take(80).collect();
             format!("сервер вернул не JSON ({e}; начало ответа: «{snippet}»)")
@@ -282,7 +292,11 @@ impl ScClient {
         let ok = self
             .http
             .get("https://api-v2.soundcloud.com/search/tracks")
-            .query(&[("client_id", id.clone()), ("q", "test".to_string()), ("limit", "1".to_string())])
+            .query(&[
+                ("client_id", id.clone()),
+                ("q", "test".to_string()),
+                ("limit", "1".to_string()),
+            ])
             .timeout(Duration::from_secs(20))
             .send()
             .map(|r| r.status().is_success())
@@ -492,7 +506,9 @@ impl ScClient {
                 "mp3"
             };
             let dest = base_no_ext.with_extension(ext);
-            self.download_to(&self.media_url(tr)?, &dest, &mut |p| progress(p, "загрузка"))?;
+            self.download_to(&self.media_url(tr)?, &dest, &mut |p| {
+                progress(p, "загрузка")
+            })?;
             return Ok(dest);
         }
 
@@ -630,7 +646,10 @@ fn find_client_id_in_js(js: &str) -> Option<String> {
                     let start = i + c.len_utf8();
                     let end = after[start..].find(['"', '\'']).map(|e| start + e)?;
                     let id = &after[start..end];
-                    if id.len() >= 20 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    if id.len() >= 20
+                        && id.len() <= 64
+                        && id.chars().all(|c| c.is_ascii_alphanumeric())
+                    {
                         return Some(id.to_string());
                     }
                 }
@@ -653,7 +672,10 @@ mod tests {
             find_client_id_in_js(js).as_deref(),
             Some("a1B2c3D4e5F6g7H8i9J0k1L2")
         );
-        assert_eq!(find_client_id_in_js("client_id = 'zZ0yY9xX8wW7vV6uU5tT4'").as_deref(), Some("zZ0yY9xX8wW7vV6uU5tT4"));
+        assert_eq!(
+            find_client_id_in_js("client_id = 'zZ0yY9xX8wW7vV6uU5tT4'").as_deref(),
+            Some("zZ0yY9xX8wW7vV6uU5tT4")
+        );
         assert_eq!(find_client_id_in_js("nope"), None);
     }
 }

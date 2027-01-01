@@ -23,9 +23,7 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     // Повторный запуск: если приложение уже работает — показать его окно.
     // (в UI-тестовом режиме синглтон отключён — тесты запускают копии подряд)
-    if std::env::var("PURPLEPLAY_UI_TEST").is_err()
-        && !tray::try_take_single_instance()
-    {
+    if std::env::var("PURPLEPLAY_UI_TEST").is_err() && !tray::try_take_single_instance() {
         return Ok(());
     }
     let options = eframe::NativeOptions {

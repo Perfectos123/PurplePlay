@@ -71,7 +71,7 @@ fn write_demo_wav(path: &std::path::Path, freq: f32, secs: u32) {
         let t = i as f32 / rate as f32;
         // лёгкое «биение», чтобы волна выглядела живее
         let env = 0.7 + 0.3 * (std::f32::consts::PI * 2.0 * t / 6.0).sin();
-        let v = (0.55 * env * (2.0 * std::f32::consts::PI * freq * t).sin() * 32767.0) as i16;
+        let v = (0.12 * env * (2.0 * std::f32::consts::PI * freq * t).sin() * 32767.0) as i16;
         data.extend_from_slice(&v.to_le_bytes());
     }
     if let Some(dir) = path.parent() {
@@ -95,6 +95,10 @@ fn write_demo_wav(path: &std::path::Path, freq: f32, secs: u32) {
     let _ = f.write_all(&data);
 }
 
+pub fn random_index(len: usize) -> usize {
+    rand_u64() as usize % len.max(1)
+}
+
 fn shuffle_vec(v: &mut [u64]) {
     for i in (1..v.len()).rev() {
         let j = (rand_u64() % (i as u64 + 1)) as usize;
@@ -103,7 +107,17 @@ fn shuffle_vec(v: &mut [u64]) {
 }
 
 fn load_image_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<TextureHandle> {
-    let img = image::open(path).ok()?;
+    let img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let img = if img.width() > 512 || img.height() > 512 {
+        img.thumbnail(512, 512)
+    } else {
+        img
+    };
     let rgba = img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ctx.load_texture(
@@ -147,8 +161,9 @@ pub struct App {
     pub fail_streak: u32,
     /// Сколько раз уже сыграли текущий трек (для локальных повторов).
     pub track_plays: HashMap<u64, u32>,
-    /// id плейлиста, который сейчас импортируется из SoundCloud.
-    pub importing_pl: Option<u64>,
+    pending: std::collections::VecDeque<u64>,
+    pub art: crate::theme::Art,
+    save_failed: bool,
     demo: bool,
     /// Режим UI-теста: дампы состояния/проб, скриншоты по запросу файла.
     pub uitest: Option<UiTest>,
@@ -156,8 +171,6 @@ pub struct App {
     pub tray: Option<crate::tray::Tray>,
     /// Признак «свернуто в трей» (окно скрыто).
     pub hidden: bool,
-    /// Фактическая ширина ряда кнопок плеера (для центрирования).
-    pub ctrl_row_w: f32,
     pub probes: Vec<(String, egui::Rect)>,
 }
 
@@ -171,21 +184,33 @@ pub struct UiTest {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         crate::theme::apply(&cc.egui_ctx);
-        let paths = Arc::new(Paths::new());
-        let lib = Library::load(paths.library_file());
+        let demo = std::env::var("PURPLEPLAY_DEMO").is_ok();
+        let mut paths = Paths::new();
+        if demo {
+            paths.data.push("demo-session");
+            let _ = std::fs::create_dir_all(paths.artwork());
+            let _ = std::fs::create_dir_all(paths.sc_cache());
+        }
+        let paths = Arc::new(paths);
+        let lib = if demo {
+            Library::empty(paths.library_file())
+        } else {
+            Library::load(paths.library_file())
+        };
         let sc = Arc::new(Mutex::new(ScClient::new()));
-        sc.lock().unwrap().set_client_id(lib.settings.sc_client_id.clone());
+        sc.lock()
+            .unwrap()
+            .set_client_id(lib.settings.sc_client_id.clone());
 
         let (tx, rx) = std::sync::mpsc::channel();
         let workers = crate::loader::spawn(tx, cc.egui_ctx.clone(), sc.clone(), paths.clone());
 
         // Локальные треки без анализа — дозаполнить в фоне.
-        let pending: Vec<Track> = lib
+        let pending = lib
             .tracks
             .iter()
             .filter(|t| t.analysis.is_none() && matches!(t.source, TrackSource::Local { .. }))
-            .take(400)
-            .cloned()
+            .map(|t| t.id)
             .collect();
         let mut app = App {
             lib,
@@ -217,34 +242,33 @@ impl App {
             rename_buf: String::new(),
             fail_streak: 0,
             track_plays: HashMap::new(),
-            importing_pl: None,
-            demo: std::env::var("PURPLEPLAY_DEMO").is_ok(),
+            pending,
+            demo,
+            save_failed: false,
+            art: crate::theme::Art::new(&cc.egui_ctx),
             tray: None,
             hidden: false,
-            ctrl_row_w: 162.0,
-            uitest: std::env::var("PURPLEPLAY_UI_TEST")
-                .ok()
-                .map(|dir| UiTest {
-                    dir: PathBuf::from(dir),
-                    shot_busy: false,
-                    shot_dest: None,
-                }),
+
+            uitest: std::env::var("PURPLEPLAY_UI_TEST").ok().map(|dir| UiTest {
+                dir: PathBuf::from(dir),
+                shot_busy: false,
+                shot_dest: None,
+            }),
             probes: vec![],
         };
+        if let Some(reason) = app.lib.read_error.clone() {
+            app.toast(
+                format!("{reason}. Сохранение отключено для защиты библиотеки."),
+                true,
+            );
+        }
         if app.demo {
-            // демо-режим: чистая библиотека, не трогаем пользовательские данные
-            app.lib = Library::empty(app.paths.library_file());
-        }
-        for t in pending {
-            app.enqueue_load(t.id);
-        }
-        if std::env::var("PURPLEPLAY_DEMO").is_ok() {
             app.load_demo();
         }
         // Сохранённые громкость/скорость — сразу в движок.
         app.apply_engine_settings();
 
-        // Трей (иконка в Windows/macOS; в Linux — только скрытие окна) и
+        // Трей (Windows/macOS) и
         // фоновый наблюдатель за повторным запуском .exe. В UI-тесте не
         // создаём: тестовые копии не должны спорить с настоящим треем и
         // забирать чужой запрос «показать окно».
@@ -258,54 +282,44 @@ impl App {
 
     /// Демонстрационная библиотека (для скриншотов/тестов UI).
     fn load_demo(&mut self) {
-        // (название, исполнитель, частота синуса для генерации, is_soundcloud).
+        // (название, исполнитель, частота синуса для генерации).
         // Локальные демо-треки — НАСТОЯЩИЕ wav-файлы (60 c), так что в тестах
         // воспроизведение, кэш декодирования и очередь проверяются по-настоящему.
-        let demo: &[(&str, &str, f32, bool)] = &[
-            ("Neon Drive", "Violet Waves", 220.0, false),
-            ("Midnight Static", "Lo-Fi Ghost", 196.0, false),
-            ("Purple Rain (Remix)", "Synth Cat", 261.6, false),
-            (
-                "Deep Focus (Extended 10 Hour Deluxe Remaster) — Ambient Room & Friends",
-                "Ambient Room",
-                174.6,
-                false,
-            ),
-            ("Bass Cathedral", "Subwoofer Cult", 110.0, false),
-            ("Night Runner", "Chrome Fox", 293.7, false),
-            ("Ultra Violet", "Prism Youth", 329.6, false),
-            ("Slow Orbit", "Violet Waves", 0.0, true),
+        let demo: &[(&str, &str, f32)] = &[
+            ("Neon Drive", "Violet Waves", 220.0),
+            ("Midnight Static", "Lo-Fi Ghost", 196.0),
+            ("Solar Drift", "Synth Cat", 261.6),
+            ("Deep Focus (Extended Mix)", "Ambient Room", 174.6),
+            ("Bass Cathedral", "Subwoofer Cult", 110.0),
+            ("Night Runner", "Chrome Fox", 293.7),
+            ("Ultra Violet", "Prism Youth", 329.6),
+            ("Slow Orbit", "Violet Waves", 247.0),
         ];
         let wav_dir = self.paths.data.join("demo");
         let _ = std::fs::create_dir_all(&wav_dir);
         let mut ids = vec![];
-        for (i, (title, artist, freq, is_sc)) in demo.iter().enumerate() {
+        for (i, (title, artist, freq)) in demo.iter().enumerate() {
             // синтетическая волна (детерминированная)
             let mut peaks = Vec::with_capacity(1200);
             let mut x = (i as u64 + 1) * 2654435761;
             for k in 0..1200 {
-                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-                let r = (x >> 33) as f32 / u32::MAX as f32;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let r = (x >> 32) as f32 / u32::MAX as f32;
                 let base = 0.35 + 0.45 * (k as f32 / 1200.0 * std::f32::consts::PI).sin().abs();
-                let v = (base * 0.8 + r * 0.3).min(1.0);
+                let v = (base * (0.35 + 0.65 * r) + 0.2 * (k as f32 / 27.0).sin().abs()).min(1.0);
                 peaks.push(v);
             }
             let id = self.lib.next_track_id();
-            let source = if *is_sc {
-                TrackSource::SoundCloud {
-                    sc_id: 90000 + i as u64,
-                    permalink: "https://soundcloud.com/violetwaves/slow-orbit".into(),
-                }
-            } else {
-                let p = wav_dir.join(format!("demo{i}.wav"));
-                write_demo_wav(&p, *freq, 60);
-                TrackSource::Local { path: p }
-            };
+            let path = wav_dir.join(format!("demo{i}.wav"));
+            write_demo_wav(&path, *freq, 60);
+            let source = TrackSource::Local { path };
             let track = Track {
                 id,
                 title: title.to_string(),
                 artist: artist.to_string(),
-                duration: if *is_sc { 214.0 } else { 60.0 },
+                duration: 60.0,
                 source,
                 artwork_url: None,
                 artwork: None,
@@ -314,21 +328,26 @@ impl App {
                 volume: None,
                 // у демо-трека №3 — 3 проигрывания подряд (для теста/демо)
                 play_count: if i == 2 { Some(3) } else { None },
-                // SC-трек — самый старый: в «Библиотеке» он последняя строка
-                added_at: Paths::now_unix()
-                    - if *is_sc { 99 } else { demo.len() - i } as u64 * 3600,
+                added_at: Paths::now_unix().saturating_sub(i as u64 * 3600),
             };
             self.lib.add_track(track);
             ids.push(id);
         }
         let pl = self.lib.add_playlist("Ночной драйв".into());
         if let Some(p) = self.lib.playlist_mut(pl) {
-            // 5 локальных + SC-трек последней строкой
             p.track_ids = ids[..5].to_vec();
             p.track_ids.push(ids[7]);
         }
         self.lib.toggle_favorite(ids[1]);
-        let queue = ids[..5].to_vec();
+        self.lib.toggle_favorite(ids[4]);
+        for (name, tracks) in [
+            ("Для работы", vec![ids[3], ids[1], ids[6]]),
+            ("На повторе", vec![ids[5], ids[0]]),
+        ] {
+            let pid = self.lib.add_playlist(name.into());
+            self.lib.playlist_mut(pid).unwrap().track_ids = tracks;
+        }
+        let queue = self.lib.playlist(pl).unwrap().track_ids.clone();
         self.base_queue = queue.clone();
         self.queue = queue;
         self.qpos = Some(0);
@@ -349,7 +368,9 @@ impl App {
             danger,
             until: Instant::now() + Duration::from_secs(4),
         });
-        self.toasts.truncate(5);
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
     }
 
     // ---------- Кэш декодированного ----------
@@ -361,7 +382,7 @@ impl App {
 
     fn cache_put(&mut self, id: u64, a: Arc<DecodedAudio>) {
         self.cache_tick += 1;
-        let size = a.samples.len() * 4;
+
         self.audio_cache.insert(id, (a, self.cache_tick));
         loop {
             let total: usize = self
@@ -372,24 +393,54 @@ impl App {
             if total <= Self::AUDIO_CACHE_BUDGET {
                 break;
             }
-            // текущий играющий трек не выселяем
-            let cur = self.engine.as_ref().and_then(|e| e.current_track());
-            if let Some((&victim, _)) = self
+            // Движок сам удерживает Arc текущего трека. Не выселяем
+            // запрошенный трек до передачи в движок, даже если он велик.
+            let keep = self.play_target.or(self.now_playing);
+            let victim = self
                 .audio_cache
                 .iter()
-                .filter(|(k, _)| Some(**k) != cur)
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, v)| (k, v.clone()))
-            {
-                // трек больше бюджета целиком — не держим его одного вечно
-                let victim_size = self.audio_cache.get(&victim).map(|(a, _)| a.samples.len() * 4).unwrap_or(0);
-                self.audio_cache.remove(&victim);
-                let _ = victim_size;
-            } else {
-                break;
+                .filter(|(k, _)| Some(**k) != keep)
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(&k, _)| k);
+            let Some(victim) = victim else { break };
+            self.audio_cache.remove(&victim);
+        }
+    }
+
+    fn save_changes(&mut self) {
+        if self.demo || !self.lib.dirty || self.lib.read_error.is_some() {
+            return;
+        }
+        match self.lib.save() {
+            Ok(()) => self.save_failed = false,
+            Err(e) => {
+                if !self.save_failed {
+                    self.toast(format!("Не удалось сохранить библиотеку: {e}"), true);
+                }
+                self.save_failed = true;
             }
         }
-        let _ = size;
+    }
+
+    pub fn remove_track(&mut self, id: u64) {
+        self.lib.remove_track(id);
+        self.queue.retain(|&i| i != id);
+        self.base_queue.retain(|&i| i != id);
+        self.pending.retain(|&i| i != id);
+        self.track_plays.remove(&id);
+        self.loading.remove(&id);
+        self.audio_cache.remove(&id);
+        if self.sel == Some(id) {
+            self.sel = None;
+        }
+        if self.now_playing == Some(id) {
+            self.now_playing = None;
+            self.play_target = None;
+            if let Some(e) = &mut self.engine {
+                e.stop();
+            }
+        }
+        self.qpos = self.queue.iter().position(|&i| Some(i) == self.now_playing);
     }
 
     fn cache_get(&self, id: u64) -> Option<Arc<DecodedAudio>> {
@@ -417,6 +468,11 @@ impl App {
 
     pub fn load_or_play(&mut self, id: u64) {
         // ручной запуск: счётчик локальных повторов начинается заново
+        if self.lib.track(id).is_none() {
+            return;
+        }
+        self.wave_drag = WaveDrag::default();
+        self.wave_menu_pos = None;
         self.track_plays.remove(&id);
         self.now_playing = Some(id);
         if self.audio_cache.contains_key(&id) {
@@ -458,11 +514,12 @@ impl App {
             self.enqueue_load(id);
             return;
         };
+        self.fail_streak = 0;
         self.ensure_engine();
         let dur = audio.duration();
         let hl = self.lib.track(id).and_then(|t| t.highlight);
         let range = if self.lib.settings.play_hl_only {
-            hl.filter(|(s, e)| e - s > 1.0)
+            hl.filter(|&(s, e)| s >= 0.0 && e <= dur && e - s >= 1.0)
                 .unwrap_or((0.0, dur))
         } else {
             (0.0, dur)
@@ -472,14 +529,19 @@ impl App {
         let ev = self.effective_volume(Some(id));
         match &mut self.engine {
             Some(e) => {
-                e.play(id, audio, range, 0.0, start_paused);
                 e.set_volume(ev);
+                e.play(id, audio, range, 0.0, start_paused);
             }
-            None => self.toast("Аудиоустройство не найдено — воспроизведение недоступно", true),
+            None => self.toast(
+                "Аудиоустройство не найдено — воспроизведение недоступно",
+                true,
+            ),
         }
         self.now_playing = Some(id);
         self.play_target = None;
-        self.prefetch_next();
+        if self.engine.is_some() {
+            self.prefetch_next();
+        }
     }
 
     fn prefetch_next(&mut self) {
@@ -499,6 +561,7 @@ impl App {
         if list.is_empty() {
             return;
         }
+        self.fail_streak = 0;
         let idx = idx.min(list.len() - 1);
         self.base_queue = list.clone();
         if self.lib.settings.shuffle {
@@ -541,6 +604,9 @@ impl App {
     }
 
     pub fn next_track(&mut self, manual: bool) {
+        if manual {
+            self.fail_streak = 0;
+        }
         let wrap = manual || self.lib.settings.repeat == RepeatMode::All;
         match self.next_index(wrap) {
             Some(i) => {
@@ -557,7 +623,11 @@ impl App {
     }
 
     pub fn prev_track(&mut self) {
-        let pos = self.engine.as_ref().and_then(|e| e.abs_position()).unwrap_or(0.0);
+        let pos = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.position())
+            .unwrap_or(0.0);
         if pos > 3.0 {
             self.seek_abs(0.0);
             return;
@@ -624,22 +694,21 @@ impl App {
             }
             return;
         }
+        if self.play_target.take().is_some() {
+            self.toast("Запуск отменён", false);
+            return;
+        }
         if self.queue.is_empty() {
-            let list: Vec<u64> = self
-                .lib
-                .tracks
-                .iter()
-                .filter(|t| t.analysis.is_some() || matches!(t.source, TrackSource::Local { .. }))
-                .map(|t| t.id)
-                .collect();
+            let list = self.view_track_ids();
             if list.is_empty() {
-                self.toast("Библиотека пуста — добавьте файлы или треки SoundCloud", false);
+                self.toast("В этом списке пока нет треков", false);
                 return;
             }
             self.play_from(list, 0);
         } else {
-            let id = self.queue[self.qpos.unwrap_or(0)];
-            self.load_or_play(id);
+            let i = self.qpos.unwrap_or(0).min(self.queue.len() - 1);
+            self.qpos = Some(i);
+            self.load_or_play(self.queue[i]);
         }
     }
 
@@ -684,7 +753,12 @@ impl App {
     }
 
     pub fn toggle_mute(&mut self) {
-        self.lib.settings.muted = !self.lib.settings.muted;
+        if self.lib.settings.volume <= 0.001 {
+            self.lib.settings.volume = 0.5;
+            self.lib.settings.muted = false;
+        } else {
+            self.lib.settings.muted = !self.lib.settings.muted;
+        }
         self.lib.mark_dirty();
         let ev = self.effective_volume(self.now_playing);
         if let Some(e) = &mut self.engine {
@@ -723,13 +797,13 @@ impl App {
     }
 
     pub fn set_speed(&mut self, v: f32) {
+        let abs = self.position_abs();
         let v = v.clamp(0.5, 2.5);
         self.lib.settings.speed = v;
         self.lib.mark_dirty();
         if let Some(e) = &mut self.engine {
             e.set_speed(v);
         }
-        let abs = self.position_abs();
         if let Some(abs) = abs {
             self.seek_abs(abs); // пересборка, чтобы позиция не «прыгнула»
         }
@@ -763,41 +837,45 @@ impl App {
     pub fn toggle_hl_playback(&mut self) {
         self.lib.settings.play_hl_only = !self.lib.settings.play_hl_only;
         self.lib.mark_dirty();
-        if let Some(e) = &mut self.engine {
-            if let Some(id) = e.current_track() {
-                let audio = e.audio();
-                let abs = e.abs_position().unwrap_or(0.0);
-                if let Some(audio) = audio {
-                    let dur = audio.duration();
-                    let hl = self.lib.track(id).and_then(|t| t.highlight);
-                    let (range, pos) = if self.lib.settings.play_hl_only {
-                        match hl.filter(|(s, ev)| ev - s > 1.0) {
-                            Some((s, ev)) => ((s, ev), 0.0),
-                            None => ((0.0, dur), 0.0),
-                        }
-                    } else {
-                        ((0.0, dur), abs.min(dur))
-                    };
-                    let paused = e.paused();
-                    e.play(id, audio, range, pos, paused);
-                }
-            }
+        self.refresh_range();
+    }
+
+    pub fn refresh_range(&mut self) {
+        let Some(e) = &mut self.engine else { return };
+        let (Some(id), Some(audio)) = (e.current_track(), e.audio()) else {
+            return;
+        };
+        let dur = audio.duration();
+        let range = self
+            .lib
+            .track(id)
+            .and_then(|t| t.highlight)
+            .filter(|&(s, b)| {
+                self.lib.settings.play_hl_only && s >= 0.0 && b <= dur && b - s >= 1.0
+            })
+            .unwrap_or((0.0, dur));
+        if e.range() == Some(range) {
+            return;
         }
+        let abs = e.abs_position().unwrap_or_default();
+        let pos = if abs >= range.0 && abs < range.1 {
+            abs - range.0
+        } else {
+            0.0
+        };
+        e.play(id, audio, range, pos, e.paused());
     }
 
     // ---------- Библиотека ----------
 
     pub fn view_track_ids(&self) -> Vec<u64> {
-        let q = self.search.to_lowercase();
+        let q = self.search.trim().to_lowercase();
         let mut ids: Vec<u64> = match self.view {
             View::Library => {
-                let mut v: Vec<u64> = self.lib.tracks.iter().map(|t| t.id).collect();
-                v.sort_by_key(|&id| {
-                    std::cmp::Reverse(
-                        self.lib.track(id).map(|t| (t.added_at, t.id)).unwrap_or((0, 0)),
-                    )
-                });
-                v
+                let mut tracks: Vec<_> =
+                    self.lib.tracks.iter().map(|t| (t.added_at, t.id)).collect();
+                tracks.sort_unstable_by(|a, b| b.cmp(a));
+                tracks.into_iter().map(|(_, id)| id).collect()
             }
             View::Favorites => self
                 .lib
@@ -815,8 +893,7 @@ impl App {
                 self.lib
                     .track(i)
                     .map(|t| {
-                        t.title.to_lowercase().contains(&q)
-                            || t.artist.to_lowercase().contains(&q)
+                        t.title.to_lowercase().contains(&q) || t.artist.to_lowercase().contains(&q)
                     })
                     .unwrap_or(false)
             });
@@ -824,64 +901,64 @@ impl App {
         ids
     }
 
-    pub fn add_local_files(&mut self, paths: Vec<PathBuf>) {
-        const EXTS: [&str; 12] = [
-            "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "mp4", "aac", "aiff", "aif", "caf",
-        ];
-        let ok_ext = |p: &std::path::Path| {
-            p.extension()
-                .and_then(|x| x.to_str())
-                .map(|x| EXTS.contains(&x.to_ascii_lowercase().as_str()))
-                .unwrap_or(false)
-        };
-        let mut files: Vec<PathBuf> = vec![];
-        let mut stack: Vec<(PathBuf, u32)> = vec![];
-        for p in paths {
-            if p.is_dir() {
-                stack.push((p, 0));
-                while let Some((dir, depth)) = stack.pop() {
-                    if depth > 3 {
-                        continue;
-                    }
-                    let Ok(rd) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for e in rd.flatten() {
-                        let path = e.path();
-                        if path.is_dir() {
-                            stack.push((path, depth + 1));
-                        } else if ok_ext(&path) {
-                            files.push(path);
-                            if files.len() > 800 {
-                                break;
-                            }
-                        }
-                    }
-                    if files.len() > 800 {
-                        break;
-                    }
+    pub fn import_target(&self) -> Option<u64> {
+        match self.view {
+            View::Library => None,
+            View::Favorites => Some(FAVORITES_ID),
+            View::Playlist(id) => Some(id),
+        }
+    }
+
+    fn add_local_files(&mut self, files: Vec<PathBuf>, target: Option<u64>) {
+        if files.is_empty() {
+            self.toast("Поддерживаемых аудиофайлов не найдено", true);
+            return;
+        }
+        let mut ids = Vec::new();
+        let known: HashMap<PathBuf, u64> = self
+            .lib
+            .tracks
+            .iter()
+            .filter_map(|t| match &t.source {
+                TrackSource::Local { path } => Some((path.clone(), t.id)),
+                _ => None,
+            })
+            .collect();
+        let before = self.lib.tracks.len();
+        for path in files {
+            let id = match known.get(&path) {
+                Some(&id) => id,
+                None => self.add_local_one(path),
+            };
+            ids.push(id);
+        }
+        let mut added = self.lib.tracks.len() - before;
+        if let Some(pid) = target {
+            if pid == FAVORITES_ID {
+                self.lib.favorites_mut();
+            }
+            if let Some(p) = self.lib.playlist_mut(pid) {
+                let mut known: HashSet<_> = p.track_ids.iter().copied().collect();
+                let n = p.track_ids.len();
+                p.track_ids
+                    .extend(ids.into_iter().filter(|i| known.insert(*i)));
+                added = p.track_ids.len() - n;
+                if added > 0 {
+                    self.lib.mark_dirty();
                 }
-            } else if ok_ext(&p) {
-                files.push(p);
             }
         }
-        files.sort();
-        let mut added = 0;
-        for f in files {
-            if self.add_local_one(f) {
-                added += 1;
-            }
+        if self.import_target() == target {
+            self.search.clear();
         }
-        if added > 0 {
+        if added == 0 {
+            self.toast("Эти треки уже добавлены", false);
+        } else {
             self.toast(format!("Добавлено треков: {added}"), false);
         }
     }
 
-    fn add_local_one(&mut self, path: PathBuf) -> bool {
-        let canon = path.canonicalize().unwrap_or(path);
-        if self.lib.local_track(&canon).is_some() {
-            return false;
-        }
+    fn add_local_one(&mut self, canon: PathBuf) -> u64 {
         let title = canon
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -902,8 +979,8 @@ impl App {
             added_at: Paths::now_unix(),
         };
         self.lib.add_track(track);
-        self.enqueue_load(id);
-        true
+        self.pending.push_back(id);
+        id
     }
 
     /// Добавление SC-трека в библиотеку. Возвращает id (0, если трек битый).
@@ -954,19 +1031,25 @@ impl App {
 
     /// Импорт плейлиста SC — в фоне (дозапрос метаданных сниппетов).
     pub fn import_sc_playlist(&mut self, pl: &ScPlaylist) {
-        let name = pl.title.clone().unwrap_or_else(|| "Плейлист SoundCloud".into());
+        let name = pl
+            .title
+            .clone()
+            .unwrap_or_else(|| "Плейлист SoundCloud".into());
         let pl_id = self.lib.add_playlist(name.clone());
         // Полные треки добавим по готовности; плейлист заполнится тогда же.
-        self.importing_pl = Some(pl_id);
+
         self.toast("Импорт плейлиста: запрашиваю данные треков…", false);
         self.workers.send(Job::ImportPlaylist {
+            playlist_id: pl_id,
             pl: Box::new(pl.clone()),
         });
     }
 
     /// Готовые (полные) треки импортированного плейлиста.
-    fn finish_sc_import(&mut self, tracks: Vec<ScTrack>, skipped: usize, name: String) {
-        let pl_id = self.importing_pl.take().unwrap_or_else(|| self.lib.add_playlist(name.clone()));
+    fn finish_sc_import(&mut self, pl_id: u64, tracks: Vec<ScTrack>, skipped: usize, name: String) {
+        if self.lib.playlist(pl_id).is_none() {
+            return;
+        }
         let mut n = 0;
         for t in &tracks {
             let id = self.add_sc_track(t);
@@ -974,11 +1057,13 @@ impl App {
                 if let Some(p) = self.lib.playlist_mut(pl_id) {
                     if !p.track_ids.contains(&id) {
                         p.track_ids.push(id);
+                        n += 1;
+                        self.lib.mark_dirty();
                     }
                 }
-                n += 1;
             }
         }
+        self.search.clear();
         self.view = View::Playlist(pl_id);
         let skip_note = if skipped > 0 {
             format!(", пропущено {skipped} (недоступны)")
@@ -1005,24 +1090,16 @@ impl App {
 
     /// Текстура обложки трека (грузит из кэша по мере надобности).
     pub fn artwork_tex(&mut self, ctx: &egui::Context, track_id: u64) -> Option<TextureHandle> {
-        let track = self.lib.track(track_id)?.clone();
-        let url = track.artwork_url.as_ref()?;
-        let key = url_key(url);
-        let path = track
-            .artwork
+        let track = self.lib.track(track_id)?;
+        if let Some(url) = track.artwork_url.clone() {
+            return self.url_tex(ctx, &url);
+        }
+        let path = track.artwork.as_ref()?;
+        let key = format!("local-{track_id}");
+        self.textures
+            .entry(key)
+            .or_insert_with(|| load_image_texture(ctx, path))
             .clone()
-            .unwrap_or_else(|| self.paths.artwork_file(&key));
-        let tkey = format!("t{key}");
-        if let Some(t) = self.textures.get(&tkey) {
-            return t.clone();
-        }
-        if !path.exists() {
-            self.enqueue_image(url.clone());
-            return None;
-        }
-        let tex = load_image_texture(ctx, &path);
-        self.textures.insert(tkey, tex.clone());
-        tex
     }
 
     /// Текстура произвольной картинки по URL (для диалога поиска).
@@ -1052,7 +1129,9 @@ impl App {
                     audio,
                     analysis,
                 } => {
-                    self.fail_streak = 0;
+                    if self.lib.track(track.id).is_none() {
+                        continue;
+                    }
                     let dur = audio.duration();
                     let id = track.id;
                     let mut title = track.title.clone();
@@ -1070,6 +1149,7 @@ impl App {
                         }
                     }
                     if let Some(tt) = self.lib.track_mut(id) {
+                        tt.artwork = track.artwork.or_else(|| tt.artwork.clone());
                         tt.title = title;
                         tt.artist = artist;
                         if (tt.duration - dur).abs() > 0.5 || tt.duration <= 0.0 {
@@ -1091,9 +1171,7 @@ impl App {
                     pct,
                     stage,
                 } => {
-                    if pct >= 1.0 {
-                        self.loading.remove(&track_id);
-                    } else if let Some(info) = self.loading.get_mut(&track_id) {
+                    if let Some(info) = self.loading.get_mut(&track_id) {
                         info.pct = pct;
                         info.stage = stage;
                     }
@@ -1104,6 +1182,15 @@ impl App {
                     error,
                 } => {
                     self.loading.remove(&track_id);
+                    if self.lib.track(track_id).is_none() {
+                        continue;
+                    }
+                    if self.play_target != Some(track_id) {
+                        if self.toasts.len() < 2 {
+                            self.toast(format!("{title}: {error}"), true);
+                        }
+                        continue;
+                    }
                     self.fail_streak += 1;
                     // Сбойный трек ПРОПУСКАЕМ: очередь идёт дальше. Чтобы не
                     // прогонять всю библиотеку мёртвых ссылок, после 8 неудач
@@ -1115,7 +1202,7 @@ impl App {
                         } else if !error.is_empty() {
                             self.toast(error, true);
                         }
-                    } else if self.fail_streak as u32 == MAX_CONSECUTIVE_FAILURES {
+                    } else if self.fail_streak == MAX_CONSECUTIVE_FAILURES {
                         self.toast(
                             "Остановлено: 8 треков подряд недоступны (нет сети, регион или удалены)"
                                 .to_string(),
@@ -1124,7 +1211,7 @@ impl App {
                     }
                     if self.play_target == Some(track_id) {
                         self.play_target = None;
-                        if self.fail_streak as u32 >= MAX_CONSECUTIVE_FAILURES {
+                        if self.fail_streak >= MAX_CONSECUTIVE_FAILURES {
                             if let Some(e) = &mut self.engine {
                                 e.stop();
                             }
@@ -1167,6 +1254,10 @@ impl App {
                         }
                     }
                 }
+                Msg::ImageFailed(key) => {
+                    self.art_pending.remove(&key);
+                    self.textures.insert(format!("u{key}"), None);
+                }
                 Msg::ImageReady { key, path } => {
                     self.art_pending.remove(&key);
                     let key2 = key.clone();
@@ -1178,8 +1269,8 @@ impl App {
                     self.lib.mark_dirty();
                     let _ = ctx;
                 }
-                Msg::PickedFiles(files) => {
-                    self.add_local_files(files);
+                Msg::PickedFiles(files, target) => {
+                    self.add_local_files(files, target);
                 }
                 Msg::ClientId(res) => match res {
                     Ok(id) => {
@@ -1190,11 +1281,12 @@ impl App {
                     Err(e) => self.toast(format!("SoundCloud: {e}"), true),
                 },
                 Msg::ScImported {
+                    playlist_id,
                     tracks,
                     skipped,
                     playlist_name,
                 } => {
-                    self.finish_sc_import(tracks, skipped, playlist_name);
+                    self.finish_sc_import(playlist_id, tracks, skipped, playlist_name);
                 }
             }
         }
@@ -1203,21 +1295,23 @@ impl App {
     // ---------- Drag & drop и клавиши ----------
 
     fn handle_dnd(&mut self, ctx: &egui::Context) {
-        let files: Vec<PathBuf> = ctx
-            .input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .map(|f| f.path().to_path_buf())
-                    .collect()
-            });
+        let files: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         if !files.is_empty() {
-            self.add_local_files(files);
+            self.workers.send(Job::Scan(files, self.import_target()));
         }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input()
+            || self.sc_win.open
+            || ctx.input(|i| i.modifiers.command || i.modifiers.alt)
+        {
             return;
         }
         let key = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
@@ -1267,14 +1361,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.probes.clear();
+        // Ограничиваем число декодированных обложек в видеопамяти.
+        if self.textures.len() > 160 {
+            self.textures.retain(|_, t| t.is_none());
+        }
 
-        // --- Закрытие окна = скрыть в трей (выход — через меню трея) ---
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.lib.save();
-            self.hidden = true;
-            crate::tray::hide_window(&ctx);
-            // отменяем реальное закрытие: процесс живёт, окно скрыто
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.save_changes();
+            if self.tray.is_some() {
+                self.hidden = true;
+                crate::tray::hide_window(&ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
 
         // --- Трей: действия из меню и кликов по иконке ---
@@ -1286,8 +1384,7 @@ impl eframe::App for App {
                         crate::tray::show_window(&ctx);
                     }
                     crate::tray::TrayAction::Quit => {
-                        self.lib.save();
-                        crate::tray::release_single_instance();
+                        self.save_changes();
                         std::process::exit(0);
                     }
                 }
@@ -1297,75 +1394,50 @@ impl eframe::App for App {
         self.drain_msgs(&ctx);
         self.handle_dnd(&ctx);
         self.shortcuts(&ctx);
+        // Держим свободные потоки для ручного запуска и поиска.
+        while self.loading.is_empty() {
+            let Some(id) = self.pending.pop_front() else {
+                break;
+            };
+            if self.lib.track(id).is_some_and(|t| t.analysis.is_none()) {
+                self.enqueue_load(id);
+            }
+        }
 
         // Конец трека → автопереход.
-        if self
-            .engine
-            .as_ref()
-            .map(|e| e.finished())
-            .unwrap_or(false)
-        {
+        if self.engine.as_ref().map(|e| e.finished()).unwrap_or(false) {
             self.on_track_end();
         }
 
-        // Автосохранение.
-        if !self.demo && self.lib.dirty && self.last_save.elapsed() > Duration::from_millis(800) {
-            self.lib.save();
-            self.last_save = Instant::now();
-        }
+        self.toasts.retain(|t| t.until > Instant::now());
+        let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
-        // Плавная анимация во время игры/загрузки.
-        if self.now_playing.is_some() {
+        crate::ui::workspace(self, ui, hovered_files);
+        crate::ui::sc_window(self, &ctx);
+        crate::ui::queue_window(self, &ctx);
+        crate::ui::toasts(self, &ctx);
+
+        // Планируем сохранение после всех обработчиков, включая окна и меню.
+        if self.lib.dirty && !self.demo && self.lib.read_error.is_none() {
+            if self.last_save.elapsed() >= Duration::from_millis(800) {
+                self.save_changes();
+                self.last_save = Instant::now();
+            }
+            if self.lib.dirty {
+                ctx.request_repaint_after(
+                    Duration::from_millis(820).saturating_sub(self.last_save.elapsed()),
+                );
+            }
+        }
+        if self.engine.as_ref().is_some_and(|e| !e.paused()) {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         if !self.loading.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-
-        // Тосты живут по таймеру.
-        let now = Instant::now();
-        self.toasts.retain(|t| t.until > now);
-
-        let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-
-        egui::Panel::bottom("player_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::BG_2)
-                    .stroke(egui::Stroke::new(1.0, crate::theme::SURFACE))
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
-            )
-            .show(ui, |ui| {
-                crate::playerbar::show(self, ui);
-            });
-
-        egui::Panel::left("nav")
-            .resizable(false)
-            .exact_size(232.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::BG_2)
-                    .inner_margin(egui::Margin::symmetric(10, 12)),
-            )
-            .show(ui, |ui| {
-                crate::ui::sidebar(self, ui);
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::BG)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
-            )
-            .show(ui, |ui| {
-                crate::ui::content(self, ui, hovered_files);
-            });
-
-        let ctx2 = ctx.clone();
-        crate::ui::sc_window(self, &ctx2);
-        crate::ui::queue_window(self, &ctx2);
-        crate::ui::toasts(self, &ctx2);
-
+        if let Some(t) = self.toasts.first() {
+            ctx.request_repaint_after(t.until.saturating_duration_since(Instant::now()));
+        }
         // В UI-тестовом режиме перерисовываемся постоянно:
         // иначе при «пустом» состоянии (нет трека/загрузок) кадры замирают
         // и дампы (probes/state/cursor) остаются от раннего кадра.
@@ -1384,6 +1456,13 @@ impl eframe::App for App {
 static SHOT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Один «тик» UI-теста: пишет probes/state/cursor, обрабатывает запрос скриншота.
+fn write_report(path: PathBuf, contents: String) {
+    let temp = path.with_extension("tmp");
+    if std::fs::write(&temp, contents).is_ok() {
+        let _ = std::fs::rename(temp, path);
+    }
+}
+
 fn ui_test_tick(app: &mut App, ctx: &egui::Context, t: &mut UiTest) {
     let dir = t.dir.clone();
     let _ = std::fs::create_dir_all(&dir);
@@ -1399,7 +1478,7 @@ fn ui_test_tick(app: &mut App, ctx: &egui::Context, t: &mut UiTest) {
             })
         })
         .collect();
-    let _ = std::fs::write(
+    write_report(
         dir.join("probes.json"),
         serde_json::to_string(&probes).unwrap_or_default(),
     );
@@ -1450,8 +1529,10 @@ fn ui_test_tick(app: &mut App, ctx: &egui::Context, t: &mut UiTest) {
         "loading_ids": app.loading.keys().copied().collect::<Vec<_>>(),
         "engine_track": app.engine.as_ref().and_then(|e| e.current_track()),
         "qpos": app.qpos,
+        "position": app.position_abs(),
+        "paused": app.engine.as_ref().map(Engine::paused),
     });
-    let _ = std::fs::write(
+    write_report(
         dir.join("state.json"),
         serde_json::to_string(&state).unwrap_or_default(),
     );
@@ -1502,5 +1583,22 @@ fn ui_test_tick(app: &mut App, ctx: &egui::Context, t: &mut UiTest) {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wav_decode_and_peaks() {
+        let file = std::env::temp_dir().join(format!("purpleplay-wave-{}.wav", std::process::id()));
+        write_demo_wav(&file, 220., 1);
+        let audio = crate::decoder::decode_file(&file).unwrap();
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.duration(), 1.);
+        assert_eq!(audio.sample_rate, 22050);
+        let peaks = crate::analyze::peaks(&audio.samples, 1, 1200);
+        assert!(peaks.iter().all(|&v| v > 0.0 && v <= 1.0));
+        std::fs::remove_file(file).unwrap();
     }
 }

@@ -2,7 +2,7 @@
 name = "purpleplay"
 version = "0.1.0"
 edition = "2021"
-description = "Современный музыкальный плеер: локальные файлы и SoundCloud, плейлисты, авто-поиск «лучшей части» трека"
+description = "Современный музыкальный плеер: локальные файлы и SoundCloud, плейлисты, выделение фрагментов трека"
 license = "MIT"
 
 [dependencies]

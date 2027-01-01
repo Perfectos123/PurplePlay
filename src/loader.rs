@@ -11,6 +11,41 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+const EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "oga", "m4a", "mp4", "aac", "aiff", "aif", "caf", "mka",
+];
+
+// Обход и канонизация путей могут блокировать поток на сетевых дисках.
+fn scan(mut pending: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    while let Some(p) = pending.pop() {
+        let Ok(path) = p.canonicalize() else { continue };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                pending.extend(
+                    entries
+                        .flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+                        .map(|e| e.path()),
+                );
+            }
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
 pub static TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_token() -> u64 {
@@ -47,11 +82,13 @@ pub enum Msg {
         key: String,
         path: PathBuf,
     },
-    PickedFiles(Vec<PathBuf>),
+    ImageFailed(String),
+    PickedFiles(Vec<PathBuf>, Option<u64>),
     ClientId(Result<String, String>),
     /// Импорт плейлиста SC завершён: полные метаданные треков + счётчик
     /// пропущенных (недоступных) треков.
     ScImported {
+        playlist_id: u64,
         tracks: Vec<ScTrack>,
         skipped: usize,
         playlist_name: String,
@@ -59,23 +96,53 @@ pub enum Msg {
 }
 
 pub enum Job {
-    Load { track: Track },
-    Resolve { token: u64, url: String },
-    Search { token: u64, q: String },
-    Image { key: String, url: String },
-    PickFiles,
+    Load {
+        track: Track,
+    },
+    Resolve {
+        token: u64,
+        url: String,
+    },
+    Search {
+        token: u64,
+        q: String,
+    },
+    Image {
+        key: String,
+        url: String,
+    },
+    PickFiles(Option<u64>),
+    Scan(Vec<PathBuf>, Option<u64>),
     /// Импорт плейлиста в фоне: дозапрос полных метаданных «сниппетов»
     /// (в ответе плейлиста часть треков без названия/исполнителя/потока).
-    ImportPlaylist { pl: Box<ScPlaylist> },
+    ImportPlaylist {
+        playlist_id: u64,
+        pl: Box<ScPlaylist>,
+    },
 }
 
 pub struct Workers {
-    pub jobs: Sender<Job>,
+    jobs: Sender<Job>,
+    local: Sender<Job>,
 }
 
 impl Workers {
     pub fn send(&self, job: Job) {
-        let _ = self.jobs.send(job);
+        let tx = if matches!(
+            &job,
+            Job::Load {
+                track: Track {
+                    source: TrackSource::Local { .. },
+                    ..
+                }
+            } | Job::PickFiles(_)
+                | Job::Scan(..)
+        ) {
+            &self.local
+        } else {
+            &self.jobs
+        };
+        let _ = tx.send(job);
     }
 }
 
@@ -87,8 +154,14 @@ pub fn spawn(
 ) -> Workers {
     let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
     let job_rx = Arc::new(Mutex::new(job_rx));
-    for _ in 0..3 {
-        let rx = job_rx.clone();
+    let (local, local_rx) = std::sync::mpsc::channel::<Job>();
+    let local_rx = Arc::new(Mutex::new(local_rx));
+    for i in 0..4 {
+        let rx = if i < 2 {
+            local_rx.clone()
+        } else {
+            job_rx.clone()
+        };
         let tx = tx.clone();
         let ctx = ctx.clone();
         let sc = sc.clone();
@@ -104,8 +177,10 @@ pub fn spawn(
             }
         });
     }
-    let _ = tx; // канал уже клонирован в воркеры
-    Workers { jobs: job_tx }
+    Workers {
+        jobs: job_tx,
+        local,
+    }
 }
 
 fn handle(
@@ -117,17 +192,13 @@ fn handle(
 ) {
     match job {
         Job::Load { track } => {
-            let had_id = sc.lock().unwrap().client_id().is_some();
+            let had_id = matches!(track.source, TrackSource::Local { .. })
+                || sc.lock().unwrap().client_id().is_some();
             if let Err(e) = load_track(&track, tx, ctx, sc, paths) {
                 let _ = tx.send(Msg::Failed {
                     track_id: track.id,
                     title: track.title.clone(),
                     error: e,
-                });
-                let _ = tx.send(Msg::Progress {
-                    track_id: track.id,
-                    pct: 1.0,
-                    stage: String::new(),
                 });
                 ctx.request_repaint();
             }
@@ -170,17 +241,13 @@ fn handle(
                 Ok(()) => {
                     let _ = tx.send(Msg::ImageReady { key, path: dest });
                 }
-                Err(e) => {
-                    let _ = tx.send(Msg::Failed {
-                        track_id: 0,
-                        title: String::new(),
-                        error: format!("обложка: {e}"),
-                    });
+                Err(_) => {
+                    let _ = tx.send(Msg::ImageFailed(key));
                 }
             }
             ctx.request_repaint();
         }
-        Job::ImportPlaylist { pl } => {
+        Job::ImportPlaylist { playlist_id, pl } => {
             let name = pl.title.clone().unwrap_or_else(|| "Плейлист".into());
             let mut full: Vec<ScTrack> = Vec::new();
             let mut skipped = 0usize;
@@ -193,7 +260,10 @@ fn handle(
                 // названия/исполнителя/потока — дозапрашиваем целиком.
                 let incomplete = t.title.is_none()
                     || t.user.is_none()
-                    || t.media.as_ref().map(|m| m.transcodings.is_empty()).unwrap_or(true);
+                    || t.media
+                        .as_ref()
+                        .map(|m| m.transcodings.is_empty())
+                        .unwrap_or(true);
                 let got = if incomplete {
                     sc.lock().unwrap().get_track(t.id).ok()
                 } else {
@@ -212,29 +282,28 @@ fn handle(
                 }
             }
             let _ = tx.send(Msg::ScImported {
+                playlist_id,
                 tracks: full,
                 skipped,
                 playlist_name: name,
             });
             ctx.request_repaint();
         }
-        Job::PickFiles => {
+        Job::Scan(files, playlist) => {
+            let _ = tx.send(Msg::PickedFiles(scan(files), playlist));
+            ctx.request_repaint();
+        }
+        Job::PickFiles(playlist) => {
             // Диалог блокирует поток — выделим отдельный.
             let tx = tx.clone();
             let ctx = ctx.clone();
             thread::spawn(move || {
                 let files = rfd::FileDialog::new()
                     .set_title("Выбрать аудиофайлы")
-                    .add_filter(
-                        "Аудио",
-                        &[
-                            "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "mp4", "aac",
-                            "aiff", "aif", "caf",
-                        ],
-                    )
+                    .add_filter("Аудио", EXTENSIONS)
                     .pick_files();
                 if let Some(files) = files {
-                    let _ = tx.send(Msg::PickedFiles(files));
+                    let _ = tx.send(Msg::PickedFiles(scan(files), playlist));
                 }
                 ctx.request_repaint();
             });
@@ -287,7 +356,20 @@ fn load_track(
         stage: "декодирование".into(),
     });
     ctx.request_repaint();
-    let audio = decoder::decode_file(&audio_file)?;
+    let mut audio = decoder::decode_file(&audio_file)?;
+    let mut track = track.clone();
+    if let Some(bytes) = audio
+        .cover
+        .take()
+        .filter(|_| matches!(track.source, TrackSource::Local { .. }))
+    {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let path = paths.artwork_file(&format!("local-{}", track.id));
+            if img.thumbnail(384, 384).to_rgb8().save(&path).is_ok() {
+                track.artwork = Some(path);
+            }
+        }
+    }
 
     // 3. Пики волны (для отрисовки; «лучшая часть» — только вручную).
     let analysis = match &track.analysis {
@@ -298,16 +380,29 @@ fn load_track(
     };
 
     let _ = tx.send(Msg::Ready {
-        track: track.clone(),
+        track,
         audio: Arc::new(audio),
         analysis,
-    });
-    let _ = tx.send(Msg::Progress {
-        track_id: track.id,
-        pct: 1.0,
-        stage: String::new(),
     });
     ctx.request_repaint();
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scan_nested_directories_once() {
+        let root = std::env::temp_dir().join(format!("purpleplay-scan-{}", std::process::id()));
+        let nested = root.join("1/2/3/4/5");
+        std::fs::create_dir_all(&nested).unwrap();
+        let song = nested.join("SONG.WAV");
+        std::fs::write(&song, []).unwrap();
+        std::fs::write(root.join("readme.txt"), []).unwrap();
+        assert_eq!(
+            scan(vec![song.clone(), root.clone(), nested]),
+            vec![song.canonicalize().unwrap()]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
