@@ -1375,8 +1375,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        self.mini.sync_frame(_frame, ctx.pixels_per_point());
         self.probes.clear();
         // Ограничиваем число декодированных обложек в видеопамяти.
         if self.textures.len() > 160 {

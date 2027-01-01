@@ -32,6 +32,8 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
+            .with_transparent(true)
+            .with_has_shadow(false)
             .with_title("PurplePlay")
             .with_inner_size([1200.0, 844.0])
             .with_min_inner_size([920.0, 620.0])

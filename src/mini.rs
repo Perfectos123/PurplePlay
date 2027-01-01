@@ -4,6 +4,8 @@ use eframe::egui::{ViewportCommand as Cmd, *};
 #[derive(Default)]
 pub struct Mini {
     pub active: bool,
+    #[cfg(windows)]
+    clipped: Option<(i32, i32, i32, i32)>,
     full: Option<(Rect, bool)>,
     position: Option<Pos2>,
 }
@@ -56,8 +58,7 @@ impl Mini {
 pub fn show(app: &mut App, ui: &mut Ui) {
     let r = ui.max_rect();
     let p = ui.painter().clone();
-    p.rect_filled(r, 0, BG);
-    app.art.panel(ui, r, true);
+    p.rect_filled(r, 24, Color32::from_rgb(35, 24, 58));
     let at = |x, y| r.min + vec2(x, y);
     let drag = ui.interact(
         Rect::from_min_max(at(0., 0.), at(228., 41.)),
@@ -166,6 +167,96 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         app.previous_item()
                     }
                 }
+            }
+        }
+    }
+}
+
+// На Windows DWM добавляет рамку и тень даже окну без заголовка.
+// Регион ограничивает также область попадания мыши в углах.
+#[cfg(windows)]
+impl Mini {
+    pub fn sync_frame(&mut self, frame: &eframe::Frame, scale: f32) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::{
+                Dwm::{
+                    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
+                    DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+                    DWMWA_NCRENDERING_POLICY,
+                },
+                Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+            },
+            UI::WindowsAndMessaging::GetWindowRect,
+        };
+        if !self.active && self.clipped.is_none() {
+            return;
+        }
+        let Ok(handle) = frame.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win.hwnd.get() as *mut std::ffi::c_void;
+        // HWND заимствован у текущего кадра, вызовы выполняются в потоке окна.
+        unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return;
+            }
+            // winit оставляет сверху пиксель вне клиентской области для тени.
+            // Обрезаем только системный отступ, не затрагивая содержимое.
+            let mut origin = POINT { x: 0, y: 0 };
+            if ClientToScreen(hwnd, &mut origin) == 0 {
+                return;
+            }
+            let top = (origin.y - rect.top).max(0);
+            let key = (
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                (48. * scale).round() as i32,
+                top,
+            );
+            if self.active && self.clipped == Some(key) {
+                return;
+            }
+            let policy = if self.active {
+                DWMNCRP_DISABLED
+            } else {
+                DWMNCRP_USEWINDOWSTYLE
+            };
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&policy as *const i32).cast(),
+                std::mem::size_of_val(&policy) as u32,
+            );
+            let border = if self.active {
+                DWMWA_COLOR_NONE
+            } else {
+                DWMWA_COLOR_DEFAULT
+            };
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&border as *const u32).cast(),
+                std::mem::size_of_val(&border) as u32,
+            );
+            if self.active {
+                let region = CreateRoundRectRgn(0, top, key.0 + 1, key.1 + 1, key.2, key.2);
+                if region.is_null() {
+                    return;
+                }
+                // При успехе Windows принимает владение HRGN.
+                if SetWindowRgn(hwnd, region, 1) == 0 {
+                    DeleteObject(region);
+                } else {
+                    self.clipped = Some(key);
+                }
+            } else if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) != 0 {
+                self.clipped = None;
             }
         }
     }
