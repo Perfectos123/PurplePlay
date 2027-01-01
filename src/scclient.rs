@@ -59,6 +59,47 @@ pub struct ScTrack {
 }
 
 impl ScTrack {
+    pub fn named(&self) -> bool {
+        self.title.as_deref().is_some_and(|v| !v.trim().is_empty())
+    }
+    pub fn importable(&self) -> bool {
+        self.id != 0
+            && self.named()
+            && self
+                .permalink_url
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+    pub fn incomplete(&self) -> bool {
+        !self.importable() || self.duration_secs() <= 0.0 || self.artist().trim().is_empty()
+    }
+    pub fn complete_from(&mut self, other: &Self) {
+        if other.id != self.id {
+            return;
+        }
+        if !self.named() {
+            self.title = other.title.clone();
+        }
+        if self.artist().trim().is_empty() {
+            self.user = other.user.clone();
+        }
+        if self.duration_secs() <= 0.0 {
+            self.duration = other.duration;
+        }
+        if self
+            .permalink_url
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            self.permalink_url = other.permalink_url.clone();
+        }
+        if self.artwork_url.is_none() {
+            self.artwork_url = other.artwork_url.clone();
+        }
+    }
+
     pub fn artist(&self) -> String {
         self.user
             .as_ref()
@@ -322,6 +363,19 @@ impl ScClient {
                 Ok(ScThing::Track(t))
             }
         }
+    }
+
+    pub fn metadata_batch(&mut self, ids: &[u64]) -> Result<Vec<ScTrack>, String> {
+        let query = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        let data = self.api_json("/tracks", &[("ids", query)])?;
+        let rows = data
+            .as_array()
+            .or_else(|| data.get("collection")?.as_array())
+            .ok_or("Нет списка треков")?;
+        Ok(rows
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect())
     }
 
     pub fn search_tracks(&mut self, q: &str, limit: u32) -> Result<Vec<ScTrack>, String> {

@@ -11,9 +11,11 @@ mod hls;
 mod icons;
 mod library;
 mod loader;
+mod mini;
 mod playerbar;
 mod scclient;
 mod theme;
+mod titlebar;
 mod tray;
 mod ui;
 mod waveform;
@@ -29,8 +31,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_title("PurplePlay")
-            .with_inner_size([1200.0, 800.0])
+            .with_inner_size([1200.0, 844.0])
             .with_min_inner_size([920.0, 620.0])
             .with_icon(gen_icon()),
         ..Default::default()

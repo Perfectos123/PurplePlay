@@ -1,7 +1,7 @@
 //! Интерактивная форма волны.
 //!
 //! «Лучшая часть» задаётся только вручную:
-//!   • Shift + перетаскивание — выделить часть прямо на волне;
+//!   • Перетаскивание правой кнопкой — выделить часть прямо на волне;
 //!   • перетаскивание ручек-маркеров — подстроить границы;
 //!   • ПКМ по волне — меню (начало/конец здесь, убрать);
 //!   • клик/перетаскивание — перемотка.
@@ -47,14 +47,14 @@ pub enum DragMode {
     /// Перетаскивание границы части.
     HlStart,
     HlEnd,
-    /// Shift+перетаскивание — выделение новой части.
+    /// перетаскивание правой кнопкой — выделение новой части.
     HlNew,
 }
 
 /// Состояние перетаскивания волны (живёт в App между кадрами).
 pub struct WaveDrag {
     pub mode: DragMode,
-    /// Начало выделения при Shift+перетаскивании (сек).
+    /// Начало выделения при перетаскивании правой кнопкой (сек).
     pub anchor: Option<f32>,
     pub preview: Option<(f32, f32)>,
 }
@@ -178,21 +178,21 @@ pub fn show(
         .interact_pointer_pos()
         .or_else(|| resp.hover_pos())
         .map(|pos| pos.x);
-    let shift = ui.input(|i| i.modifiers.shift);
+    let selecting = resp.dragged_by(egui::PointerButton::Secondary);
     if let Some(x) = pointer_x {
         let on_handle = hl
             .map(|(s, e)| near(x, to_x(s)) || near(x, to_x(e)))
             .unwrap_or(false);
-        if on_handle || shift {
+        if on_handle || selecting {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
     }
 
-    if resp.dragged_by(egui::PointerButton::Primary) {
+    if selecting || resp.dragged_by(egui::PointerButton::Primary) {
         let Some(x) = pointer_x else { return out };
         let t = to_t(x);
         if drag.mode == DragMode::None {
-            if shift {
+            if selecting {
                 drag.mode = DragMode::HlNew;
                 // Якорь — точка НАЖАТИЯ кнопки (а не текущая позиция):
                 // при быстром рывке курсор уже далеко от места нажатия.
@@ -232,7 +232,7 @@ pub fn show(
         drag.preview = out.highlight_live;
     }
 
-    if resp.drag_stopped_by(egui::PointerButton::Primary) {
+    if resp.drag_stopped() {
         match drag.mode {
             DragMode::HlStart | DragMode::HlEnd | DragMode::HlNew => {
                 out.highlight = drag.preview.filter(|(s, e)| e - s >= 1.0);
@@ -247,7 +247,7 @@ pub fn show(
         *drag = WaveDrag::default();
     }
 
-    if resp.clicked() && drag.mode == DragMode::None && !shift {
+    if resp.clicked() && drag.mode == DragMode::None {
         if let Some(x) = resp.interact_pointer_pos().map(|pos| pos.x) {
             out.seek = Some(to_t(x));
         }
@@ -283,7 +283,7 @@ pub fn show(
         }
         ui.separator();
         ui.label(
-            egui::RichText::new("Shift + перетащить по волне — выделить часть")
+            egui::RichText::new("Перетащить правой кнопкой по волне — выделить часть")
                 .size(11.0)
                 .color(TEXT_FAINT),
         );
@@ -298,7 +298,7 @@ pub fn show(
     let hint = if hl.is_some() {
         "Клик — перемотка · ручки — границы части · ПКМ — меню"
     } else {
-        "Клик — перемотка · Shift + перетащить — выделить лучшую часть · ПКМ — меню"
+        "Клик — перемотка · Перетащить правой кнопкой — выделить лучшую часть · ПКМ — меню"
     };
     if let Some(x) = pointer_x {
         let detail = hl

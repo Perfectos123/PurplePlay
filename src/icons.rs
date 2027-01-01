@@ -301,27 +301,6 @@ pub fn dots(p: &Painter, r: Rect, c: Color32) {
     }
 }
 
-pub fn list(p: &Painter, r: Rect, c: Color32) {
-    let r = shrink(r, r.width() * 0.08);
-    let st = Stroke::new(1.8, c);
-    let n = 3;
-    for i in 0..n {
-        let y = r.top() + r.height() * (i as f32 + 0.5) / n as f32;
-        p.line_segment(
-            [
-                Pos2::new(r.left(), y),
-                Pos2::new(r.left() + r.width() * 0.72, y),
-            ],
-            st,
-        );
-        p.add(Shape::circle_filled(
-            Pos2::new(r.right(), y),
-            r.height() * 0.075,
-            c,
-        ));
-    }
-}
-
 pub fn music_note(p: &Painter, r: Rect, c: Color32) {
     let r = shrink(r, r.width() * 0.16);
     let rad = r.width() * 0.22;

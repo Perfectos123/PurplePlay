@@ -150,7 +150,7 @@ pub struct App {
     pub search: String,
     pub toasts: Vec<Toast>,
     pub sc_win: ScDialog,
-    pub queue_win: bool,
+    pub mini: crate::mini::Mini,
     pub last_save: Instant,
     pub wave_drag: WaveDrag,
     /// Позиция открытия ПКМ-меню волны (сек).
@@ -234,7 +234,7 @@ impl App {
             search: String::new(),
             toasts: vec![],
             sc_win: ScDialog::default(),
-            queue_win: false,
+            mini: Default::default(),
             last_save: Instant::now(),
             wave_drag: WaveDrag::new(),
             wave_menu_pos: None,
@@ -632,6 +632,9 @@ impl App {
             self.seek_abs(0.0);
             return;
         }
+        self.previous_item();
+    }
+    pub fn previous_item(&mut self) {
         match self.prev_index(true) {
             Some(i) => {
                 self.qpos = Some(i);
@@ -737,8 +740,8 @@ impl App {
             .and_then(|i| self.lib.track(i))
             .map(|t| t.volume_mult())
             .unwrap_or(1.0);
-        // Локальный множитель трека — до 200%, поэтому итог тоже до 2.0.
-        (g * m).clamp(0.0, 2.0)
+        // Локальный множитель трека — до 500%, поэтому итог тоже до 5.0.
+        (g * m).clamp(0.0, 5.0)
     }
 
     pub fn set_volume(&mut self, v: f32) {
@@ -769,7 +772,7 @@ impl App {
     /// Локальная громкость трека (меню ⋯). None = обычная (100%).
     pub fn set_track_volume(&mut self, id: u64, v: Option<f32>) {
         if let Some(t) = self.lib.track_mut(id) {
-            t.volume = v.map(|x| x.clamp(0.0, 2.0));
+            t.volume = v.map(|x| x.clamp(0.0, 5.0));
         }
         self.lib.mark_dirty();
         if self.now_playing == Some(id) {
@@ -983,13 +986,44 @@ impl App {
         id
     }
 
+    fn repair_metadata(&mut self, t: &ScTrack) {
+        let Some(id) = self.lib.sc_track(t.id).map(|v| v.id) else {
+            return;
+        };
+        let Some(old) = self.lib.track_mut(id) else {
+            return;
+        };
+        let mut changed = false;
+        if (old.title.trim().is_empty() || old.title == "Без названия") && t.named() {
+            old.title = t.title();
+            changed = true;
+        }
+        if old.artist.trim().is_empty() && !t.artist().is_empty() {
+            old.artist = t.artist();
+            changed = true;
+        }
+        if old.duration <= 0.0 && t.duration_secs() > 0.0 {
+            old.duration = t.duration_secs();
+            changed = true;
+        }
+        if old.artwork_url.is_none() && t.artwork_url.is_some() {
+            old.artwork_url = t.artwork_url.clone();
+            changed = true;
+        }
+        if changed {
+            self.lib.mark_dirty();
+        }
+    }
+
     /// Добавление SC-трека в библиотеку. Возвращает id (0, если трек битый).
     pub fn add_sc_track(&mut self, t: &ScTrack) -> u64 {
         if t.id == 0 {
             return 0;
         }
         if let Some(existing) = self.lib.sc_track(t.id) {
-            return existing.id;
+            let id = existing.id;
+            self.repair_metadata(t);
+            return id;
         }
         let permalink = t.permalink_url.clone().unwrap_or_default();
         if permalink.is_empty() {
@@ -1229,6 +1263,9 @@ impl App {
                                 self.sc_win.error = None;
                             }
                             Ok(crate::scclient::ScThing::Playlist(p)) => {
+                                for t in &p.tracks {
+                                    self.repair_metadata(t);
+                                }
                                 self.sc_win.results = Some(ScResults::Playlist(Box::new(p)));
                                 self.sc_win.error = None;
                             }
@@ -1309,7 +1346,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input()
-            || self.sc_win.open
+            || (self.sc_win.open && !self.mini.active)
             || ctx.input(|i| i.modifiers.command || i.modifiers.alt)
         {
             return;
@@ -1334,26 +1371,6 @@ impl App {
             let v = (self.lib.settings.volume - 0.05).max(0.0);
             self.set_volume(v);
         }
-        if key(egui::Key::N) {
-            self.next_track(true);
-        }
-        if key(egui::Key::P) {
-            self.prev_track();
-        }
-        if key(egui::Key::S) {
-            self.toggle_shuffle();
-        }
-        if key(egui::Key::L) {
-            self.cycle_repeat();
-        }
-        if key(egui::Key::H) {
-            self.toggle_hl_playback();
-        }
-        if key(egui::Key::F) {
-            if let Some(id) = self.now_playing {
-                self.lib.toggle_favorite(id);
-            }
-        }
     }
 }
 
@@ -1376,21 +1393,18 @@ impl eframe::App for App {
         }
 
         // --- Трей: действия из меню и кликов по иконке ---
-        if let Some(tr) = &self.tray {
-            while let Ok(act) = tr.pending.try_recv() {
-                match act {
-                    crate::tray::TrayAction::Show => {
-                        self.hidden = false;
-                        crate::tray::show_window(&ctx);
-                    }
-                    crate::tray::TrayAction::Quit => {
-                        self.save_changes();
-                        std::process::exit(0);
-                    }
+        while let Some(action) = self.tray.as_ref().and_then(|tr| tr.pending.try_recv().ok()) {
+            match action {
+                crate::tray::TrayAction::Mini => {
+                    self.hidden = false;
+                    self.mini.enter(&ctx);
+                }
+                crate::tray::TrayAction::Quit => {
+                    self.save_changes();
+                    std::process::exit(0);
                 }
             }
         }
-
         self.drain_msgs(&ctx);
         self.handle_dnd(&ctx);
         self.shortcuts(&ctx);
@@ -1412,11 +1426,13 @@ impl eframe::App for App {
         self.toasts.retain(|t| t.until > Instant::now());
         let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
-        crate::ui::workspace(self, ui, hovered_files);
-        crate::ui::sc_window(self, &ctx);
-        crate::ui::queue_window(self, &ctx);
-        crate::ui::toasts(self, &ctx);
-
+        if self.mini.active {
+            crate::mini::show(self, ui);
+        } else {
+            crate::ui::workspace(self, ui, hovered_files);
+            crate::ui::sc_window(self, &ctx);
+            crate::ui::toasts(self, &ctx);
+        }
         // Планируем сохранение после всех обработчиков, включая окна и меню.
         if self.lib.dirty && !self.demo && self.lib.read_error.is_none() {
             if self.last_save.elapsed() >= Duration::from_millis(800) {
@@ -1513,7 +1529,7 @@ fn ui_test_tick(app: &mut App, ctx: &egui::Context, t: &mut UiTest) {
         "hl": app.now_playing.and_then(|id| app.lib.track(id)).and_then(|t| t.highlight),
         "volume": app.lib.settings.volume,
         "muted": app.lib.settings.muted,
-        "queue_win": app.queue_win,
+        "mini": app.mini.active,
         "sc_win": app.sc_win.open,
         "sc_input": app.sc_win.input,
         "search": app.search,

@@ -46,6 +46,26 @@ fn scan(mut pending: Vec<PathBuf>) -> Vec<PathBuf> {
     files
 }
 
+// Ответ может быть не по порядку и не содержать недоступные треки.
+fn complete_preview(tracks: &mut [ScTrack], mut fetch: impl FnMut(&[u64]) -> Vec<ScTrack>) {
+    for group in tracks.chunks_mut(50) {
+        let ids: Vec<_> = group
+            .iter()
+            .filter(|t| t.id != 0 && t.incomplete())
+            .map(|t| t.id)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let details = fetch(&ids);
+        for t in group {
+            if let Some(info) = details.iter().find(|v| v.id == t.id) {
+                t.complete_from(info);
+            }
+        }
+    }
+}
+
 pub static TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_token() -> u64 {
@@ -211,13 +231,25 @@ fn handle(
         Job::Resolve { token, url } => {
             let mut c = sc.lock().unwrap();
             let had_id = c.client_id().is_some();
-            let res = c.resolve(&url);
+            let mut res = c.resolve(&url);
             if !had_id {
                 if let Some(id) = c.client_id() {
                     let _ = tx.send(Msg::ClientId(Ok(id.to_string())));
                 }
             }
             drop(c);
+            if let Ok(ScThing::Playlist(pl)) = &mut res {
+                complete_preview(&mut pl.tracks, |ids| {
+                    sc.lock().unwrap().metadata_batch(ids).unwrap_or_default()
+                });
+                for t in &mut pl.tracks {
+                    if t.id != 0 && t.incomplete() {
+                        if let Ok(info) = sc.lock().unwrap().get_track(t.id) {
+                            t.complete_from(&info);
+                        }
+                    }
+                }
+            }
             let _ = tx.send(Msg::ScResolved { token, thing: res });
             ctx.request_repaint();
         }
@@ -256,29 +288,16 @@ fn handle(
                     skipped += 1;
                     continue;
                 }
-                // «Сниппет»: в ответе плейлиста у части треков нет
-                // названия/исполнителя/потока — дозапрашиваем целиком.
-                let incomplete = t.title.is_none()
-                    || t.user.is_none()
-                    || t.media
-                        .as_ref()
-                        .map(|m| m.transcodings.is_empty())
-                        .unwrap_or(true);
-                let got = if incomplete {
-                    sc.lock().unwrap().get_track(t.id).ok()
-                } else {
-                    None
-                };
-                match got {
-                    Some(ft) => full.push(ft),
-                    None => {
-                        if incomplete {
-                            // трек недоступен (регион/удалён) — пропускаем
-                            skipped += 1;
-                        } else {
-                            full.push(t.clone());
-                        }
+                let mut track = t.clone();
+                if !track.importable() {
+                    if let Ok(info) = sc.lock().unwrap().get_track(t.id) {
+                        track.complete_from(&info);
                     }
+                }
+                if track.importable() {
+                    full.push(track);
+                } else {
+                    skipped += 1;
                 }
             }
             let _ = tx.send(Msg::ScImported {
@@ -405,4 +424,19 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn playlist_preview_preserves_order_and_missing_rows() {
+    let mut tracks:Vec<ScTrack>=serde_json::from_str(r#"[{"id":1,"title":"First","duration":2000,"user":{"username":"A"},"permalink_url":"a"},{"id":2},{"id":3},{"id":4,"title":" "},{"id":2}]"#).unwrap();
+    complete_preview(&mut tracks, |ids| {
+        assert_eq!(ids, &[2, 3, 4, 2]);
+        serde_json::from_str(r#"[{"id":4,"title":"Fourth","permalink_url":"d"},{"id":2,"title":"Second","duration":80000,"user":{"username":"B"},"permalink_url":"b"}]"#).unwrap()
+    });
+    assert_eq!(tracks[0].title(), "First");
+    assert_eq!(tracks[1].duration_secs(), 80.);
+    assert_eq!(tracks[1].artist(), "B");
+    assert!(!tracks[2].importable());
+    assert_eq!(tracks[3].title(), "Fourth");
+    assert_eq!(tracks[4].title(), "Second");
 }

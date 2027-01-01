@@ -1,7 +1,7 @@
 //! Скрытие в системный трей вместо выхода, single-instance и возврат окна.
 //!
 //! Windows/macOS: иконка в трее (крейт `tray-icon`) с меню
-//! «Показать / Выход»; клик по иконке возвращает окно.
+//! «Выход». Левый клик открывает мини-плеер.
 //! Linux: без значка трея закрываем приложение.
 //!
 //! Важно: когда окно скрыто, цикл отрисовки egui спит. Поэтому все
@@ -18,7 +18,7 @@ pub struct Tray {
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[allow(dead_code)] // на Linux варианты приходят только из внешних событий
 pub enum TrayAction {
-    Show,
+    Mini,
     Quit,
 }
 
@@ -92,14 +92,14 @@ fn create_impl(rgba: &[u8], w: u32, h: u32, ctx: &egui::Context) -> Option<Tray>
     let (tx, rx) = mpsc::channel::<TrayAction>();
     let tx_menu = tx.clone();
 
-    let show = MenuItem::with_id("show", "Показать PurplePlay", true, None);
     let quit = MenuItem::with_id("quit", "Выход", true, None);
 
     let menu = Menu::new();
-    let _ = menu.append_items(&[&show, &quit]);
+    let _ = menu.append_items(&[&quit]);
 
     let tray = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("PurplePlay")
         .with_icon(icon)
         .build()
@@ -107,26 +107,16 @@ fn create_impl(rgba: &[u8], w: u32, h: u32, ctx: &egui::Context) -> Option<Tray>
 
     // Обработчик кликов по пунктам меню — в фоне.
     let menu_channel = tray_icon::menu::MenuEvent::receiver();
-    let ctx_menu_show = ctx.clone();
+
     let ctx_menu_quit = ctx.clone();
     std::thread::spawn(move || {
         for ev in menu_channel.iter() {
-            match ev.id().as_ref() {
-                "show" => {
-                    // Показываем сразу из фонового потока и будим UI.
-                    show_window(&ctx_menu_show);
-                    let _ = tx_menu.send(TrayAction::Show);
-                }
-                "quit" => {
-                    let _ = tx_menu.send(TrayAction::Quit);
-                    ctx_menu_quit.request_repaint();
-                }
-                _ => {}
+            if ev.id().as_ref() == "quit" {
+                let _ = tx_menu.send(TrayAction::Quit);
+                ctx_menu_quit.request_repaint();
             }
         }
     });
-
-    // Клик по самой иконке — показать окно (LeftClick в tray-icon).
     let tray_channel = tray_icon::TrayIconEvent::receiver();
     let ctx_tray = ctx.clone();
     std::thread::spawn(move || {
@@ -142,8 +132,8 @@ fn create_impl(rgba: &[u8], w: u32, h: u32, ctx: &egui::Context) -> Option<Tray>
                 if button == tray_icon::MouseButton::Left
                     && button_state == tray_icon::MouseButtonState::Up
                 {
+                    let _ = tx.send(TrayAction::Mini);
                     show_window(&ctx_tray);
-                    let _ = tx.send(TrayAction::Show);
                 }
             }
         }

@@ -37,7 +37,7 @@ pub struct Track {
     /// Пользовательская «лучшая часть» (сек от начала) — только ручное задание.
     #[serde(default)]
     pub highlight: Option<(f32, f32)>,
-    /// Локальная громкость трека (множитель 0.0..=2.0, т.е. 0–200%); None = 100%.
+    /// Локальная громкость трека (множитель 0.0..=5.0, т.е. 0–500%); None = 100%.
     #[serde(default)]
     pub volume: Option<f32>,
     /// Сколько раз трек играет подряд (1 = как обычно).
@@ -48,9 +48,9 @@ pub struct Track {
 }
 
 impl Track {
-    /// Локальный множитель громкости (1.0, если не задан); 0.0–2.0 = 0–200%.
+    /// Локальный множитель громкости (1.0, если не задан); 0.0–5.0 = 0–500%.
     pub fn volume_mult(&self) -> f32 {
-        self.volume.unwrap_or(1.0).clamp(0.0, 2.0)
+        self.volume.unwrap_or(1.0).clamp(0.0, 5.0)
     }
 
     /// Число проигрываний подряд (по умолчанию 1).
@@ -472,5 +472,19 @@ mod tests {
         assert!(lib.playlists.iter().all(|p| p.track_ids.is_empty()));
         assert!(lib.tracks.is_empty());
         fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn track_gain_round_trip() {
+    let mut track:Track=serde_json::from_str(r#"{"id":1,"title":"Test","artist":"","duration":12,"source":{"type":"Local","path":"demo.wav"}}"#).unwrap();
+    assert_eq!(track.volume_mult(), 1.);
+    for (input, expected) in [(0., 0.), (2.5, 2.5), (5., 5.), (6., 5.)] {
+        track.volume = Some(input);
+        let saved = serde_json::to_string(&track).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Track>(&saved).unwrap().volume_mult(),
+            expected
+        );
     }
 }

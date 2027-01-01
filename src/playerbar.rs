@@ -68,7 +68,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let resp = ui
             .interact(heart, ui.scope_id().with("bar_fav"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Избранное (F)");
+            .on_hover_text("Избранное");
         app.probe("card_heart", heart);
         icons::heart(
             &p,
@@ -110,14 +110,14 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
         ui,
         22.0,
         app.lib.settings.shuffle,
-        "Перемешать (S)",
+        "Перемешать",
         |p, r, c| icons::shuffle(p, r, c),
     );
     app.probe("shuffle", shuffle.rect);
     if shuffle.clicked() {
         app.toggle_shuffle();
     }
-    let prev = icon_button(ui, 30.0, false, "Предыдущий (P)", |p, r, c| {
+    let prev = icon_button(ui, 30.0, false, "Предыдущий", |p, r, c| {
         icons::skip(p, r, c, false)
     });
     app.probe("prev", prev.rect);
@@ -125,7 +125,7 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
         app.prev_track();
     }
     play_button(app, ui);
-    let next = icon_button(ui, 30.0, false, "Следующий (N)", |p, r, c| {
+    let next = icon_button(ui, 30.0, false, "Следующий", |p, r, c| {
         icons::skip(p, r, c, true)
     });
     app.probe("next", next.rect);
@@ -191,14 +191,23 @@ fn play_button(app: &mut App, ui: &mut egui::Ui) {
 
 fn right_block(app: &mut App, ui: &mut egui::Ui) {
     ui.spacing_mut().item_spacing.x = 12.0;
-    let q = icon_button(ui, 20.0, app.queue_win, "Очередь", |p, r, c| {
-        icons::list(p, r, c)
+    let mini = icon_button(ui, 20., false, "Мини-плеер", |p, r, c| {
+        p.rect_stroke(
+            r.shrink2(egui::vec2(1., 3.)),
+            3,
+            egui::Stroke::new(1.6, c),
+            egui::StrokeKind::Inside,
+        );
+        p.rect_filled(
+            egui::Rect::from_min_size(r.min + egui::vec2(9., 9.), egui::vec2(7., 5.)),
+            1,
+            c,
+        );
     });
-    app.probe("queue_btn", q.rect);
-    if q.clicked() {
-        app.queue_win = !app.queue_win;
+    app.probe("mini", mini.rect);
+    if mini.clicked() {
+        app.mini.enter(ui.ctx());
     }
-
     let speed_label = format!("{}×", app.lib.settings.speed);
     let menu = ui.menu_button(
         egui::RichText::new(speed_label).size(12.5).color(TEXT_DIM),
@@ -248,7 +257,7 @@ fn right_block(app: &mut App, ui: &mut egui::Ui) {
         ui,
         19.0,
         app.lib.settings.play_hl_only && has_hl,
-        "Играть только лучшую часть (H). Часть выделяется на волне: Shift+перетащить",
+        "Играть только лучшую часть. Часть выделяется на волне: перетащите правой кнопкой",
         |p, r, c| icons::bolt(p, r, c),
     );
     app.probe("hl_btn", hl.rect);
@@ -256,7 +265,10 @@ fn right_block(app: &mut App, ui: &mut egui::Ui) {
         if has_hl {
             app.toggle_hl_playback();
         } else {
-            app.toast("Зажмите Shift и выделите фрагмент на волне", false);
+            app.toast(
+                "Зажмите правую кнопку мыши и выделите фрагмент на волне",
+                false,
+            );
         }
     }
 }

@@ -138,7 +138,8 @@ pub fn workspace(app: &mut App, ui: &mut egui::Ui, hovered: bool) {
     egui::Image::from_texture(&app.art.frost)
         .tint(white(40))
         .paint_at(ui, screen);
-    let bounds = screen.shrink(16.0);
+    crate::titlebar::show(app, ui, screen);
+    let bounds = screen.shrink(16.0).with_min_y(screen.top() + 60.0);
     let mut bar = bounds;
     bar.min.y = bar.bottom() - 122.0;
     let mut nav = bounds;
@@ -214,24 +215,7 @@ fn subsection(ui: &mut egui::Ui, label: &str) -> Rect {
 fn sidebar(app: &mut App, ui: &mut egui::Ui) {
     let compact = ui.available_height() < 500.0;
     ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
-    let (brand, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), if compact { 46.0 } else { 62.0 }),
-        Sense::hover(),
-    );
-    let p = ui.painter_at(brand);
-    let center = brand.left_center() + Vec2::new(29.0, 0.0);
-    glow(&p, center, 32.0, ACCENT, 8);
-    let logo = Rect::from_center_size(center, Vec2::splat(35.0));
-    glass(&p, logo, 13, ACCENT);
-    icons::bolt(&p, logo.shrink(2.0), Color32::WHITE);
-    p.text(
-        brand.left_center() + Vec2::new(57.0, -1.0),
-        Align2::LEFT_CENTER,
-        "PurplePlay",
-        bold(21.0),
-        TEXT,
-    );
-    ui.add_space(if compact { 3.0 } else { 13.0 });
+    subsection(ui, "МЕДИАТЕКА");
     let fav = app
         .lib
         .playlist(FAVORITES_ID)
@@ -257,16 +241,6 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
     app.probe("nav_fav", r.rect);
     if r.clicked() {
         navigate(app, View::Favorites)
-    }
-    let r = nav_item(
-        ui,
-        app.queue_win,
-        "Очередь",
-        Some(app.queue.len()),
-        icons::list,
-    );
-    if r.clicked() {
-        app.queue_win = !app.queue_win;
     }
     ui.add_space(if compact { 2.0 } else { 11.0 });
     ui.separator();
@@ -522,7 +496,7 @@ fn banner(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
     if editing {
         let width = (r.width() * 0.46).min(360.0);
         let field = Rect::from_min_size(title_pos - Vec2::new(0.0, 17.0), Vec2::new(width, 34.0));
-        let edit = ui.place(
+        ui.place(
             field,
             egui::TextEdit::singleline(&mut app.rename_buf)
                 .font(bold(20.0))
@@ -534,11 +508,17 @@ fn banner(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
                 .with_max_x(field.right() + 66.0),
             egui::Button::new("OK"),
         );
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.rename_pl = None;
-        } else if confirm.clicked()
-            || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        if ui
+            .place(
+                field
+                    .translate(Vec2::new(width + 72., 0.))
+                    .with_max_x(field.right() + 160.),
+                egui::Button::new("Отмена"),
+            )
+            .clicked()
         {
+            app.rename_pl = None;
+        } else if confirm.clicked() {
             if let Some(pl) = app.rename_pl.and_then(|id| app.lib.playlist_mut(id)) {
                 if !app.rename_buf.trim().is_empty() {
                     pl.name = app.rename_buf.trim().into();
@@ -1017,7 +997,7 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
     // Локальная громкость только для этого трека
     {
         let cur = app.lib.track(id).and_then(|t| t.volume);
-        // Слайдер в процентах: 0–200%, по умолчанию 100%.
+        // Слайдер в процентах: 0–500%, по умолчанию 100%.
         let mut v = cur.unwrap_or(1.0) * 100.0;
         ui.menu_button(
             format!(
@@ -1028,7 +1008,7 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
             |ui| {
                 if ui
                     .add(
-                        egui::Slider::new(&mut v, 0.0..=200.0)
+                        egui::Slider::new(&mut v, 0.0..=500.0)
                             .text("%")
                             .fixed_decimals(0)
                             .show_value(true),
@@ -1098,9 +1078,11 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
             }
             _ => {
                 ui.label(
-                    egui::RichText::new("⚡ Часть задаётся на волне плеера: Shift + перетащить")
-                        .color(TEXT_FAINT)
-                        .size(11.5),
+                    egui::RichText::new(
+                        "⚡ Часть задаётся на волне плеера: Перетащить правой кнопкой",
+                    )
+                    .color(TEXT_FAINT)
+                    .size(11.5),
                 );
             }
         }
@@ -1190,10 +1172,7 @@ pub fn sc_window(app: &mut App, ctx: &egui::Context) {
                 let edit = egui::TextEdit::singleline(&mut app.sc_win.input)
                     .hint_text("Ссылка на трек/плейлист SoundCloud или поисковый запрос…")
                     .desired_width((ui.available_width() - 86.0).max(80.0));
-                let r = ui.add(edit);
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    action = Some(0);
-                }
+                ui.add(edit);
                 if accent_button(ui, "Найти", false).clicked() {
                     action = Some(0);
                 }
@@ -1283,7 +1262,7 @@ pub fn sc_window(app: &mut App, ctx: &egui::Context) {
             }
             app.sc_win.results = results;
         });
-    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !open {
         app.sc_win.open = false;
     }
     if action == Some(0) {
@@ -1336,7 +1315,11 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
         &p,
         Pos2::new(art_r.right() + 10.0, rect.top() + 8.0),
         Align2::LEFT_TOP,
-        &t.title(),
+        if t.named() {
+            t.title.as_deref().unwrap_or_default()
+        } else {
+            "Название недоступно"
+        },
         FontId::proportional(13.5),
         TEXT,
         rect.width() - 200.0,
@@ -1353,11 +1336,24 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
     p.text(
         Pos2::new(rect.right() - 130.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        fmt_time(t.duration_secs()),
+        if t.duration_secs() > 0.0 {
+            fmt_time(t.duration_secs())
+        } else {
+            "—".into()
+        },
         FontId::proportional(12.0),
         TEXT_DIM,
     );
-    // кнопка
+    if !t.importable() {
+        p.text(
+            Pos2::new(rect.right() - 64.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "Нет данных",
+            FontId::proportional(12.0),
+            TEXT_DIM,
+        );
+        return;
+    }
     let already = app
         .lib
         .sc_track(t.id)
@@ -1427,123 +1423,6 @@ fn sc_row(app: &mut App, ui: &mut egui::Ui, t: &ScTrack) {
                 app.toast("У трека нет доступной ссылки", true);
             }
         }
-    }
-}
-
-// ---------- Очередь ----------
-
-pub fn queue_window(app: &mut App, ctx: &egui::Context) {
-    if !app.queue_win {
-        return;
-    }
-    let mut open = app.queue_win;
-    let queue = app.queue.clone();
-    let qpos = app.qpos;
-    let mut jump: Option<usize> = None;
-    egui::Window::new("Очередь")
-        .open(&mut open)
-        .default_width(430.0)
-        .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -30.0))
-        .show(ctx, |ui| {
-            if queue.is_empty() {
-                ui.set_min_height(60.0);
-                ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new("Очередь пуста — запустите трек или плейлист")
-                            .color(TEXT_DIM)
-                            .size(13.0),
-                    );
-                });
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for (i, &id) in queue.iter().enumerate() {
-                            let Some(track) = app.lib.track(id).cloned() else {
-                                continue;
-                            };
-                            let cur = qpos == Some(i);
-                            let h = 40.0;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), h),
-                                Sense::click(),
-                            );
-                            let p = ui.painter_at(rect);
-                            if cur {
-                                p.add(Shape::rect_filled(
-                                    rect,
-                                    CornerRadius::same(8),
-                                    Color32::from_rgba_unmultiplied(139, 92, 246, 26),
-                                ));
-                            } else if resp.hovered() {
-                                p.add(Shape::rect_filled(rect, CornerRadius::same(8), SURFACE_2));
-                            }
-                            if cur {
-                                let t = ui.input(|i| i.time);
-                                icons::eq_bars(
-                                    &p,
-                                    Rect::from_min_size(
-                                        rect.left_top() + Vec2::new(10.0, 11.0),
-                                        Vec2::new(16.0, 18.0),
-                                    ),
-                                    ACCENT_BRIGHT,
-                                    t,
-                                );
-                            } else {
-                                p.text(
-                                    Pos2::new(rect.left() + 18.0, rect.center().y),
-                                    Align2::CENTER_CENTER,
-                                    format!("{}", i + 1),
-                                    FontId::proportional(11.5),
-                                    TEXT_FAINT,
-                                );
-                            }
-                            draw_truncated(
-                                &p,
-                                Pos2::new(rect.left() + 36.0, rect.top() + 5.0),
-                                Align2::LEFT_TOP,
-                                &track.title,
-                                FontId::proportional(13.0),
-                                if cur { ACCENT_BRIGHT } else { TEXT },
-                                rect.width() - 130.0,
-                            );
-                            draw_truncated(
-                                &p,
-                                Pos2::new(rect.left() + 36.0, rect.top() + 21.0),
-                                Align2::LEFT_TOP,
-                                if track.artist.is_empty() {
-                                    "—"
-                                } else {
-                                    &track.artist
-                                },
-                                FontId::proportional(11.0),
-                                TEXT_DIM,
-                                rect.width() - 130.0,
-                            );
-                            p.text(
-                                Pos2::new(rect.right() - 10.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                fmt_time(track.duration),
-                                FontId::monospace(11.0),
-                                TEXT_DIM,
-                            );
-                            if resp.clicked() {
-                                jump = Some(i);
-                            }
-                            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                    });
-            }
-        });
-    app.queue_win = open && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    if let Some(i) = jump {
-        app.qpos = Some(i);
-        let id = app.queue[i];
-        app.load_or_play(id);
     }
 }
 
