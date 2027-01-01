@@ -137,7 +137,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 icons::close(&p, b.shrink(5.), TEXT);
                 if resp.clicked() {
                     if app.tray.is_some() {
-                        crate::tray::hide_window(ui.ctx());
+                        app.hide_to_tray(ui.ctx());
                     } else {
                         ui.ctx().send_viewport_cmd(Cmd::Minimized(true));
                     }

@@ -11,14 +11,48 @@ pub const FAVORITES_ID: u64 = 0;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type")]
 pub enum TrackSource {
-    Local { path: PathBuf },
-    SoundCloud { sc_id: u64, permalink: String },
+    Local {
+        path: PathBuf,
+    },
+    Service {
+        link: crate::import::Link,
+        file: Option<PathBuf>,
+    },
+    SoundCloud {
+        sc_id: u64,
+        permalink: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Analysis {
-    /// Пики волны для отрисовки (0..=1), ~1200 значений.
-    pub peaks: Vec<f32>,
+    /// Пики волны для отрисовки (0..=255), ~1200 значений.
+    #[serde(with = "peak_values")]
+    pub peaks: Vec<u8>,
+}
+
+// На экране достаточно 256 уровней. Сохраняем совместимость с JSON 0..1.
+mod peak_values {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(values: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(
+            values
+                .iter()
+                .map(|&v| (v as f32 * 1000. / 255.).round() / 1000.),
+        )
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let values = Vec::<f32>::deserialize(d)?;
+        Ok(super::Analysis::new(values).peaks)
+    }
+}
+
+impl Analysis {
+    pub fn new(values: Vec<f32>) -> Self {
+        Self {
+            peaks: values.iter().map(|v| (v * 255.).round() as u8).collect(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -48,6 +82,13 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn external_link(&self) -> Option<&crate::import::Link> {
+        match &self.source {
+            TrackSource::Service { link, file: None } => Some(link),
+            _ => None,
+        }
+    }
+
     /// Локальный множитель громкости (1.0, если не задан); 0.0–5.0 = 0–500%.
     pub fn volume_mult(&self) -> f32 {
         self.volume.unwrap_or(1.0).clamp(0.0, 5.0)
@@ -170,15 +211,15 @@ impl Library {
 
     pub fn load(path: PathBuf) -> Library {
         let mut lib = Library::empty(path);
-        let text = match fs::read_to_string(&lib.path) {
-            Ok(text) => text,
+        let file = match fs::File::open(&lib.path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return lib,
             Err(e) => {
                 lib.read_error = Some(e.to_string());
                 return lib;
             }
         };
-        let mut f = match serde_json::from_str::<LibraryFile>(&text) {
+        let mut f = match serde_json::from_reader::<_, LibraryFile>(std::io::BufReader::new(file)) {
             Ok(f) if f.version <= 1 => f,
             _ => {
                 lib.read_error = Some("Неверный формат или версия library.json".into());
@@ -487,4 +528,20 @@ fn track_gain_round_trip() {
             expected
         );
     }
+}
+
+#[test]
+fn compact_peaks_read_legacy_json_and_round_trip() {
+    let a: Analysis = serde_json::from_str(r#"{"peaks":[0.0,0.5,1.0]}"#).unwrap();
+    assert_eq!(a.peaks, [0, 128, 255]);
+    let all = Analysis {
+        peaks: (0..=255).collect(),
+    };
+    let raw = serde_json::to_string(&all).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Analysis>(&raw).unwrap().peaks,
+        all.peaks
+    );
+    let wave = Analysis::new(vec![0.3; 1200]);
+    assert_eq!(wave.peaks.capacity(), 1200);
 }

@@ -73,6 +73,8 @@ pub fn next_token() -> u64 {
 }
 
 pub enum Msg {
+    Metadata(u64, Option<crate::import::Metadata>),
+    Attached(u64, PathBuf),
     /// Трек декодирован (и проанализирован, если нужно).
     Ready {
         track: Track,
@@ -116,6 +118,9 @@ pub enum Msg {
 }
 
 pub enum Job {
+    Metadata(u64, crate::import::Link),
+    Attach(u64),
+    PickFolder(Option<u64>),
     Load {
         track: Track,
     },
@@ -152,10 +157,12 @@ impl Workers {
             &job,
             Job::Load {
                 track: Track {
-                    source: TrackSource::Local { .. },
+                    source: TrackSource::Local { .. } | TrackSource::Service { .. },
                     ..
                 }
             } | Job::PickFiles(_)
+                | Job::Attach(_)
+                | Job::PickFolder(_)
                 | Job::Scan(..)
         ) {
             &self.local
@@ -212,7 +219,7 @@ fn handle(
 ) {
     match job {
         Job::Load { track } => {
-            let had_id = matches!(track.source, TrackSource::Local { .. })
+            let had_id = !matches!(track.source, TrackSource::SoundCloud { .. })
                 || sc.lock().unwrap().client_id().is_some();
             if let Err(e) = load_track(&track, tx, ctx, sc, paths) {
                 let _ = tx.send(Msg::Failed {
@@ -312,15 +319,41 @@ fn handle(
             let _ = tx.send(Msg::PickedFiles(scan(files), playlist));
             ctx.request_repaint();
         }
-        Job::PickFiles(playlist) => {
+        Job::Metadata(token, link) => {
+            let _ = tx.send(Msg::Metadata(token, link.lookup()));
+            ctx.request_repaint();
+        }
+        Job::Attach(id) => {
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Привязать аудиофайл")
+                    .add_filter("Аудио", EXTENSIONS)
+                    .pick_file()
+                {
+                    let _ = tx.send(Msg::Attached(id, path));
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Job::PickFiles(playlist) | Job::PickFolder(playlist) => {
+            let folder = matches!(job, Job::PickFolder(_));
             // Диалог блокирует поток — выделим отдельный.
             let tx = tx.clone();
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let files = rfd::FileDialog::new()
-                    .set_title("Выбрать аудиофайлы")
-                    .add_filter("Аудио", EXTENSIONS)
-                    .pick_files();
+                let files = if folder {
+                    rfd::FileDialog::new()
+                        .set_title("Выбрать папку с музыкой")
+                        .pick_folder()
+                        .map(|p| vec![p])
+                } else {
+                    rfd::FileDialog::new()
+                        .set_title("Выбрать аудиофайлы")
+                        .add_filter("Аудио", EXTENSIONS)
+                        .pick_files()
+                };
                 if let Some(files) = files {
                     let _ = tx.send(Msg::PickedFiles(scan(files), playlist));
                 }
@@ -339,7 +372,13 @@ fn load_track(
 ) -> Result<(), String> {
     // 1. Локальный файл с аудио.
     let audio_file: PathBuf = match &track.source {
-        TrackSource::Local { path } => {
+        TrackSource::Service { file: None, .. } => {
+            return Err("Привяжите аудиофайл в меню трека".into())
+        }
+        TrackSource::Local { path }
+        | TrackSource::Service {
+            file: Some(path), ..
+        } => {
             if !path.exists() {
                 return Err("файл не найден".into());
             }
@@ -375,12 +414,12 @@ fn load_track(
         stage: "декодирование".into(),
     });
     ctx.request_repaint();
-    let mut audio = decoder::decode_file(&audio_file)?;
+    let (mut audio, peaks) = decoder::decode_file(&audio_file, track.analysis.is_none())?;
     let mut track = track.clone();
     if let Some(bytes) = audio
         .cover
         .take()
-        .filter(|_| matches!(track.source, TrackSource::Local { .. }))
+        .filter(|_| !matches!(track.source, TrackSource::SoundCloud { .. }))
     {
         if let Ok(img) = image::load_from_memory(&bytes) {
             let path = paths.artwork_file(&format!("local-{}", track.id));
@@ -391,12 +430,7 @@ fn load_track(
     }
 
     // 3. Пики волны (для отрисовки; «лучшая часть» — только вручную).
-    let analysis = match &track.analysis {
-        Some(a) => Some(a.clone()),
-        None => Some(Analysis {
-            peaks: crate::analyze::peaks(&audio.samples, audio.channels, 1200),
-        }),
-    };
+    let analysis = peaks.map(Analysis::new);
 
     let _ = tx.send(Msg::Ready {
         track,

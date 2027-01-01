@@ -1,25 +1,95 @@
-//! Аудио-движок на rodio: воспроизведение срезов декодированных сэмплов,
+//! Аудио-движок на rodio: потоковое воспроизведение,
 //! пауза, громкость, скорость, позиция, признак конца.
 
 use crate::decoder::DecodedAudio;
 use rodio::Source;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+    Arc,
+};
 use std::time::Instant;
 
-// Перемотка и повторы разделяют исходный буфер, без копирования PCM.
+// Декодер блокируется при заполнении очереди, в том числе на паузе.
+// Аудиопоток не ждёт диска и при нехватке данных выдаёт кадр тишины.
 struct AudioSlice {
     audio: Arc<DecodedAudio>,
-    indices: std::ops::Range<usize>,
+    blocks: Receiver<Vec<f32>>,
+    block: std::vec::IntoIter<f32>,
+    silence: usize,
+    samples_read: usize,
+    consumed: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
 }
+
+impl AudioSlice {
+    fn new(audio: Arc<DecodedAudio>, range: std::ops::Range<usize>) -> (Self, Receiver<String>) {
+        // Не более 512 КиБ PCM в очереди для стерео.
+        const QUEUE_LEN: usize = 16;
+        const BLOCK_FRAMES: usize = 4096;
+        let (tx, blocks) = mpsc::sync_channel(QUEUE_LEN);
+        let (errors, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let input = audio.clone();
+        std::thread::spawn(move || {
+            let chunk = BLOCK_FRAMES * input.channels;
+            let result = input.stream(
+                range,
+                || stop.load(Ordering::Relaxed),
+                |samples| samples.chunks(chunk).all(|s| tx.send(s.to_vec()).is_ok()),
+            );
+            if let Err(e) = result {
+                let _ = errors.send(e);
+            }
+            drop(tx);
+        });
+        (
+            Self {
+                audio,
+                blocks,
+                block: Vec::new().into_iter(),
+                silence: 0,
+                samples_read: 0,
+                consumed: Arc::new(AtomicUsize::new(0)),
+                cancelled,
+            },
+            rx,
+        )
+    }
+}
+
+impl Drop for AudioSlice {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Iterator for AudioSlice {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        self.indices.next().map(|i| self.audio.samples[i])
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.indices.size_hint()
+        if self.silence > 0 {
+            self.silence -= 1;
+            return Some(0.);
+        }
+        if self.block.len() == 0 {
+            match self.blocks.try_recv() {
+                Ok(block) => self.block = block.into_iter(),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {
+                    self.silence = self.audio.channels - 1;
+                    return Some(0.);
+                }
+            }
+        }
+        let sample = self.block.next()?;
+        self.samples_read += 1;
+        if self.samples_read % 256 == 0 || self.block.len() == 0 {
+            self.consumed.store(self.samples_read, Ordering::Relaxed);
+        }
+        Some(sample)
     }
 }
 impl Source for AudioSlice {
@@ -46,6 +116,8 @@ struct PlayState {
     pos0: f32,
     paused: bool,
     appended_at: Instant,
+    consumed: Arc<AtomicUsize>,
+    errors: Receiver<String>,
 }
 
 pub struct Engine {
@@ -91,22 +163,18 @@ impl Engine {
             r = (0.0, dur);
         }
         let pos = pos_in_range.clamp(0.0, (r.1 - r.0).max(0.0));
-        let ch = audio.channels.max(1);
-        let sr = audio.sample_rate.max(1);
-        let s0 = (((r.0 + pos) * sr as f32).round() as usize).saturating_mul(ch);
-        let s1 = (((r.1) * sr as f32).round() as usize)
-            .saturating_mul(ch)
-            .min(audio.samples.len());
+        let frame = |seconds: f32| {
+            ((seconds * audio.sample_rate as f32).round() as usize).min(audio.frames)
+        };
+        let (source, errors) = AudioSlice::new(audio.clone(), frame(r.0 + pos)..frame(r.1));
+        let consumed = source.consumed.clone();
         let player = Player::connect_new(self._device.mixer());
         player.set_volume(self.volume);
         player.set_speed(self.speed);
         if paused {
             player.pause();
         }
-        player.append(AudioSlice {
-            audio: audio.clone(),
-            indices: s0.min(s1)..s1,
-        });
+        player.append(source);
         // Прежний Player дропнется и остановится.
         self.player = Some(player);
         self.st = Some(PlayState {
@@ -116,6 +184,8 @@ impl Engine {
             pos0: pos,
             paused,
             appended_at: Instant::now(),
+            consumed,
+            errors,
         });
     }
 
@@ -134,9 +204,9 @@ impl Engine {
     /// Позиция внутри текущего диапазона (сек).
     pub fn position(&self) -> Option<f32> {
         let st = self.st.as_ref()?;
-        let p = self.player.as_ref()?;
-        // get_pos() — фактическое время звучания; пересчёт в позицию трека.
-        let elapsed = p.get_pos().as_secs_f32() * self.speed;
+        // Считаем кадры исходного трека, исключая тишину при ожидании данных.
+        let elapsed = (st.consumed.load(Ordering::Relaxed) / st.audio.channels) as f32
+            / st.audio.sample_rate as f32;
         Some((st.pos0 + elapsed).min(st.range.1 - st.range.0))
     }
 
@@ -152,6 +222,10 @@ impl Engine {
 
     pub fn is_playing_track(&self) -> bool {
         self.st.is_some()
+    }
+
+    pub fn stream_error(&self) -> Option<String> {
+        self.st.as_ref()?.errors.try_recv().ok()
     }
 
     pub fn finished(&self) -> bool {
@@ -208,30 +282,56 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     #[test]
-    fn shared_slice_respects_stereo_boundaries() {
-        let audio = Arc::new(DecodedAudio {
-            samples: vec![0., 0., 0.25, -0.25, 0.5, -0.5, 0., 0.],
-            channels: 2,
-            sample_rate: 44100,
-            title: None,
-            artist: None,
-            cover: None,
-        });
-        let slice = AudioSlice {
-            audio: audio.clone(),
-            indices: 2..6,
-        };
-        assert_eq!(slice.channels().get(), 2);
-        assert_eq!(slice.sample_rate().get(), 44100);
-        assert_eq!(slice.collect::<Vec<_>>(), &audio.samples[2..6]);
-        assert_eq!(
-            AudioSlice {
-                audio,
-                indices: 8..8
-            }
-            .next(),
-            None
-        );
+    fn stereo_seek_and_end_of_stream() {
+        let path =
+            std::env::temp_dir().join(format!("purpleplay-stereo-{}.wav", std::process::id()));
+        let mut wav = b"RIFF".to_vec();
+        let frames = 96000u32;
+        wav.extend((36 + frames * 4).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(32000u32.to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend((frames * 4).to_le_bytes());
+        for frame in 0..frames {
+            let i = (frame % 32768) as i16;
+            wav.extend(i.to_le_bytes());
+            wav.extend((-i).to_le_bytes());
+        }
+        std::fs::write(&path, wav).unwrap();
+        let (audio, peaks) = crate::decoder::decode_file(&path, false).unwrap();
+        assert!(peaks.is_none());
+        let audio = Arc::new(audio);
+        let (mut source, errors) = AudioSlice::new(audio.clone(), 12345..15345);
+        assert_eq!(source.channels().get(), 2);
+        assert_eq!(source.sample_rate().get(), 8000);
+        // Дождаться завершения короткой выборки, не полагаясь на скорость диска.
+        assert!(matches!(
+            errors.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        for i in 12345..15345 {
+            let value = i as f32 / 32768.;
+            assert_eq!(source.next(), Some(value));
+            assert_eq!(source.next(), Some(-value));
+        }
+        assert_eq!(source.next(), None);
+        assert_eq!(source.consumed.load(Ordering::Relaxed), 6000);
+        // Даже без потребителя (пауза) декодер должен прерваться при смене трека.
+        let (paused, done) = AudioSlice::new(audio.clone(), 0..audio.frames);
+        let first = paused.blocks.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.len() <= 4096 * 2);
+        assert!(matches!(done.try_recv(), Err(TryRecvError::Empty)));
+        drop(paused);
+        assert!(matches!(
+            done.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        let (_source, errors) = AudioSlice::new(audio, 0..100);
+        assert!(errors.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }

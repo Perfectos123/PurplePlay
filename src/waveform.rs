@@ -78,7 +78,7 @@ impl Default for WaveDrag {
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
-    peaks: &[f32],
+    peaks: &[u8],
     duration: f32,
     pos_abs: f32,
     highlight: Option<(f32, f32)>,
@@ -116,7 +116,7 @@ pub fn show(
             0.08 + 0.05 * ((i * 37) % 13) as f32 / 13.0
         } else {
             let idx = (frac * peaks.len() as f32) as usize;
-            peaks[idx.min(peaks.len() - 1)]
+            peaks[idx.min(peaks.len() - 1)] as f32 / 255.
         };
         let bh = (v * h * 0.94).max(1.5);
         let color = if t <= pos_abs {

@@ -281,7 +281,7 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
             )
         })
         .collect();
-    let height = (ui.available_height() - 133.0).max(44.0);
+    let height = (ui.available_height() - 89.0).max(44.0);
     egui::ScrollArea::vertical()
         .min_scrolled_height(44.0)
         .max_height(height)
@@ -323,17 +323,10 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        let r = nav_item(ui, false, "SoundCloud", None, |p, r, _| {
-            icons::cloud(p, r, Color32::from_rgb(255, 154, 107))
-        });
-        app.probe("sc_open", r.rect);
+        let r = nav_item(ui, app.import.open, "Импорт", None, icons::plus);
+        app.probe("import_open", r.rect);
         if r.clicked() {
-            app.sc_win.open = true;
-        }
-        let r = nav_item(ui, false, "Файлы с диска", None, icons::folder);
-        app.probe("files_open", r.rect);
-        if r.clicked() {
-            app.workers.send(Job::PickFiles(app.import_target()));
+            app.import.open = true;
         }
         ui.separator();
     });
@@ -548,7 +541,7 @@ fn banner(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
             .sum()
     };
     let meta = if blank {
-        "Добавьте треки с устройства или из SoundCloud".into()
+        "Выберите «Импорт» или перетащите музыку в окно".into()
     } else if duration > 0.0 {
         format!("{}   •   {}", count_label(ids.len()), fmt_time(duration))
     } else {
@@ -580,32 +573,7 @@ fn banner(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
         {
             app.search.clear();
         }
-    } else if ids.is_empty() {
-        if action(
-            ui,
-            "import",
-            btn(0.0, 184.0),
-            "Добавить файлы",
-            true,
-            icons::plus,
-        )
-        .clicked()
-        {
-            app.workers.send(Job::PickFiles(app.import_target()));
-        }
-        if action(
-            ui,
-            "cloud",
-            btn(195.0, 151.0),
-            "SoundCloud",
-            false,
-            icons::cloud,
-        )
-        .clicked()
-        {
-            app.sc_win.open = true;
-        }
-    } else {
+    } else if !ids.is_empty() {
         let r = action(ui, "all", btn(0.0, 143.0), "Играть всё", true, icons::play);
         app.probe("play_all", r.rect);
         if r.clicked() {
@@ -624,7 +592,14 @@ fn banner(app: &mut App, ui: &mut egui::Ui, ids: &[u64]) {
         let more = action(
             ui,
             "more",
-            btn(if ids.is_empty() { 357.0 } else { 205.0 }, 40.0),
+            btn(
+                if ids.is_empty() && app.search.is_empty() {
+                    0.0
+                } else {
+                    205.0
+                },
+                40.0,
+            ),
             "",
             false,
             icons::dots,
@@ -737,6 +712,7 @@ fn content(app: &mut App, ui: &mut egui::Ui) {
 
 fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[u64]) {
     let Some(t) = app.lib.track(id) else { return };
+    let external = t.external_link().cloned();
     let (title, artist, duration, hl, rep_n) = (
         t.title.clone(),
         t.artist.clone(),
@@ -760,7 +736,9 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
     }
     let slot = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(19.0));
     let is_paused = app.engine.as_ref().is_none_or(|e| e.paused());
-    if is_playing && !is_paused {
+    if external.is_some() {
+        icons::cloud(&p, slot, ACCENT_BRIGHT);
+    } else if is_playing && !is_paused {
         icons::eq_bars(&p, slot, ACCENT_BRIGHT, ui.input(|i| i.time));
     } else if resp.hovered() || is_playing {
         icons::play(&p, slot, if is_playing { ACCENT_BRIGHT } else { TEXT });
@@ -794,7 +772,13 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
         .get(&id)
         .map(|l| format!("{}…", l.stage))
         .unwrap_or_else(|| {
-            if artist.is_empty() {
+            if let Some(link) = &external {
+                if artist.is_empty() {
+                    link.service().name().into()
+                } else {
+                    format!("{} · {}", artist, link.service().name())
+                }
+            } else if artist.is_empty() {
                 "Неизвестный исполнитель".to_string()
             } else {
                 artist
@@ -843,57 +827,58 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
         FontId::proportional(13.0),
         TEXT_DIM,
     );
-    let rep_r = Rect::from_center_size(
-        rect.right_center() - Vec2::new(196.0, 0.0),
-        Vec2::new(30.0, 23.0),
-    );
-    let rep = ui
-        .interact(rep_r, ui.scope_id().with(("rep", id)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if idx < 6 {
-        app.probe(&format!("row{}_rep", idx + 1), rep_r);
+    if external.is_none() {
+        let rep_r = Rect::from_center_size(
+            rect.right_center() - Vec2::new(196.0, 0.0),
+            Vec2::new(30.0, 23.0),
+        );
+        let rep = ui
+            .interact(rep_r, ui.scope_id().with(("rep", id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if idx < 6 {
+            app.probe(&format!("row{}_rep", idx + 1), rep_r);
+        }
+        if rep_n > 1 {
+            p.add(Shape::rect_filled(
+                rep_r,
+                CornerRadius::same(11),
+                ACCENT_DEEP,
+            ));
+            p.rect_stroke(
+                rep_r,
+                CornerRadius::same(11),
+                Stroke::new(1.0, ACCENT),
+                egui::StrokeKind::Middle,
+            );
+            p.text(
+                rep_r.center(),
+                Align2::CENTER_CENTER,
+                format!("×{rep_n}"),
+                FontId::proportional(10.5),
+                ACCENT_BRIGHT,
+            );
+        } else if rep.hovered() {
+            p.rect_stroke(
+                rep_r,
+                CornerRadius::same(11),
+                Stroke::new(1.0, TEXT_DIM),
+                egui::StrokeKind::Middle,
+            );
+            p.text(
+                rep_r.center(),
+                Align2::CENTER_CENTER,
+                "×1",
+                FontId::proportional(10.5),
+                TEXT_DIM,
+            );
+        } else if resp.hovered() {
+            icons::repeat(&p, rep_r.shrink(5.0), TEXT_FAINT, false);
+        }
+        if rep.clicked() {
+            app.cycle_track_repeat(id);
+        }
+        let _ = rep.on_hover_text("Сколько раз трек играет подряд (клик: 1→2→3→5→10)");
     }
-    if rep_n > 1 {
-        p.add(Shape::rect_filled(
-            rep_r,
-            CornerRadius::same(11),
-            ACCENT_DEEP,
-        ));
-        p.rect_stroke(
-            rep_r,
-            CornerRadius::same(11),
-            Stroke::new(1.0, ACCENT),
-            egui::StrokeKind::Middle,
-        );
-        p.text(
-            rep_r.center(),
-            Align2::CENTER_CENTER,
-            format!("×{rep_n}"),
-            FontId::proportional(10.5),
-            ACCENT_BRIGHT,
-        );
-    } else if rep.hovered() {
-        p.rect_stroke(
-            rep_r,
-            CornerRadius::same(11),
-            Stroke::new(1.0, TEXT_DIM),
-            egui::StrokeKind::Middle,
-        );
-        p.text(
-            rep_r.center(),
-            Align2::CENTER_CENTER,
-            "×1",
-            FontId::proportional(10.5),
-            TEXT_DIM,
-        );
-    } else if resp.hovered() {
-        icons::repeat(&p, rep_r.shrink(5.0), TEXT_FAINT, false);
-    }
-    if rep.clicked() {
-        app.cycle_track_repeat(id);
-    }
-    let _ = rep.on_hover_text("Сколько раз трек играет подряд (клик: 1→2→3→5→10)");
-
     // ♥ — interact() по точному прямоугольнику (без лишних виджетов)
     let fav = app.lib.is_favorite(id);
     let heart_r = Rect::from_min_size(
@@ -951,12 +936,18 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
     // перехватывают клик на своих прямоугольниках.
     if resp.clicked() {
         app.sel = Some(id);
-        app.play_from(view_ids.to_vec(), idx);
+        if let Some(link) = &external {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(link.url()));
+        } else {
+            app.play_from(view_ids.to_vec(), idx);
+        }
     }
     if idx < 6 {
         app.probe(&format!("row{}", idx + 1), rect);
     }
-    if is_playing && !is_paused {
+    if let Some(link) = external {
+        resp = resp.on_hover_text(format!("Открыть в {}", link.service().name()));
+    } else if is_playing && !is_paused {
         resp = resp.on_hover_text("Играет — клик, чтобы начать заново");
     }
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -967,17 +958,46 @@ fn track_row(app: &mut App, ui: &mut egui::Ui, id: u64, idx: usize, view_ids: &[
 
 fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: usize) {
     ui.set_max_width(320.0);
-    if ui.button("Играть").clicked() {
+    let external = app
+        .lib
+        .track(id)
+        .is_some_and(|t| t.external_link().is_some());
+    if let Some(crate::library::TrackSource::Service { link, .. }) =
+        app.lib.track(id).map(|t| &t.source)
+    {
+        if ui
+            .button(format!("Открыть в {}", link.service().name()))
+            .clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(link.url()));
+            ui.close();
+            return;
+        }
+        if ui
+            .button(if external {
+                "Привязать аудиофайл"
+            } else {
+                "Заменить аудиофайл"
+            })
+            .clicked()
+        {
+            app.workers.send(Job::Attach(id));
+            ui.close();
+            return;
+        }
+    }
+    if !external && ui.button("Играть").clicked() {
         app.play_from(view_ids.to_vec(), idx);
         ui.close();
         return;
     }
-    if ui
-        .button(format!(
-            "Повторы подряд   ×{}",
-            app.lib.track(id).map_or(1, |t| t.repeat_count())
-        ))
-        .clicked()
+    if !external
+        && ui
+            .button(format!(
+                "Повторы подряд   ×{}",
+                app.lib.track(id).map_or(1, |t| t.repeat_count())
+            ))
+            .clicked()
     {
         app.cycle_track_repeat(id);
     }
@@ -995,7 +1015,7 @@ fn row_menu(app: &mut App, ui: &mut egui::Ui, id: u64, view_ids: &[u64], idx: us
         return;
     }
     // Локальная громкость только для этого трека
-    {
+    if !external {
         let cur = app.lib.track(id).and_then(|t| t.volume);
         // Слайдер в процентах: 0–500%, по умолчанию 100%.
         let mut v = cur.unwrap_or(1.0) * 100.0;
@@ -1150,6 +1170,161 @@ fn dnd_overlay(ui: &mut egui::Ui) {
         FontId::proportional(18.0),
         TEXT,
     );
+}
+
+pub fn import_window(app: &mut App, ctx: &egui::Context) {
+    use crate::import::Service;
+    if !app.import.open {
+        return;
+    }
+    let mut d = std::mem::take(&mut app.import);
+    let modal = egui::Modal::new(egui::Id::unique("import_dialog")).frame(
+        egui::Frame::popup(&ctx.global_style())
+            .inner_margin(22)
+            .corner_radius(18),
+    );
+    let response = modal.show(ctx, |ui| {
+        ui.set_width(390.);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(d.service.map_or("Импорт", Service::name)).font(bold(22.)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, 22., false, "Закрыть", icons::close).clicked() {
+                    d.open = false;
+                }
+            });
+        });
+        ui.add_space(12.);
+        import_content(app, ui, &mut d);
+    });
+    if d.open && !response.should_close() {
+        app.import = d;
+    }
+}
+
+fn import_content(app: &mut App, ui: &mut egui::Ui, d: &mut crate::import::Dialog) {
+    use crate::import::{Dialog, Link, Service};
+    if let Some(service) = d.service {
+        ui.label("Ссылка на трек");
+        let hint = match service {
+            Service::Spotify => "https://open.spotify.com/track/…",
+            Service::Yandex => "https://music.yandex.ru/album/…/track/…",
+        };
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut d.input)
+                .desired_width(f32::INFINITY)
+                .hint_text(hint),
+        );
+        if edit.changed() {
+            d.pending = None;
+            d.meta = Default::default();
+            d.message.clear();
+        }
+        let parsed = Link::parse(service, &d.input);
+        if !d.input.is_empty() && parsed.is_none() {
+            ui.colored_label(TEXT_DIM, "Нужна прямая ссылка на один трек.");
+        }
+        ui.add_space(6.);
+        if d.pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Получаем данные трека…");
+            });
+        } else if let Some(link) = parsed.as_ref() {
+            if ui.button("Получить данные").clicked()
+                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
+                let token = next_token();
+                d.pending = Some(token);
+                d.message.clear();
+                app.workers.send(Job::Metadata(token, link.clone()));
+            }
+        }
+        if !d.message.is_empty() {
+            ui.colored_label(TEXT_DIM, &d.message);
+        }
+        ui.add_space(8.);
+        ui.add_enabled_ui(d.pending.is_none(), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut d.meta.title)
+                    .hint_text("Название трека")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut d.meta.artist)
+                    .hint_text("Исполнитель (необязательно)")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        ui.add_space(8.);
+        ui.colored_label(
+            TEXT_DIM,
+            concat!(
+                "Трек откроется в сервисе. Чтобы слушать в PurplePlay, ",
+                "выберите «Привязать аудиофайл» в меню трека."
+            ),
+        );
+        ui.add_space(12.);
+        ui.horizontal(|ui| {
+            if ui.button("Назад").clicked() {
+                *d = Dialog {
+                    open: true,
+                    ..Default::default()
+                };
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ready =
+                    parsed.is_some() && d.pending.is_none() && !d.meta.title.trim().is_empty();
+                let add = ui.add_enabled(
+                    ready,
+                    egui::Button::new("Добавить")
+                        .fill(ACCENT_DEEP)
+                        .min_size(Vec2::new(118., 34.)),
+                );
+                app.probe("add_link", add.rect);
+                if add.clicked() {
+                    if let Some(link) = parsed {
+                        let target = app.import_target();
+                        let id = link.save(&mut app.lib, std::mem::take(&mut d.meta), target);
+                        app.sel = Some(id);
+                        app.search.clear();
+                        app.toast("Трек сохранён в библиотеке", false);
+                        d.open = false;
+                    }
+                }
+            });
+        });
+    } else {
+        ui.colored_label(TEXT_DIM, "Выберите источник музыки");
+        ui.add_space(8.);
+        if nav_item(ui, false, "Аудиофайлы", None, icons::music_note).clicked() {
+            app.workers.send(Job::PickFiles(app.import_target()));
+            d.open = false;
+        }
+        if nav_item(ui, false, "Папка с музыкой", None, icons::folder).clicked() {
+            app.workers.send(Job::PickFolder(app.import_target()));
+            d.open = false;
+        }
+        ui.separator();
+        if nav_item(ui, false, "SoundCloud", None, icons::cloud).clicked() {
+            app.sc_win.open = true;
+            d.open = false;
+        }
+        for service in [Service::Yandex, Service::Spotify] {
+            let color = match service {
+                Service::Yandex => Color32::from_rgb(255, 199, 50),
+                Service::Spotify => Color32::from_rgb(38, 208, 104),
+            };
+            let choice = nav_item(ui, false, service.name(), None, |p, r, _| {
+                icons::music_note(p, r, color)
+            });
+            app.probe(service.name(), choice.rect);
+            if choice.clicked() {
+                d.service = Some(service);
+            }
+        }
+    }
 }
 
 // ---------- Окно SoundCloud ----------
@@ -1482,4 +1657,83 @@ mod tests {
             assert_eq!(super::count_label(n), title);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn smoke_import_dialog() {
+    // Запускаем с отдельной библиотекой и без системного трея.
+    if std::env::var_os("PURPLEPLAY_IMPORT_TEST").is_none() {
+        let home =
+            std::env::temp_dir().join(format!("purpleplay-import-ui-{}", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::smoke_import_dialog"])
+            .env("PURPLEPLAY_IMPORT_TEST", "1")
+            .env("PURPLEPLAY_UI_TEST", &home)
+            .env_remove("PURPLEPLAY_DEMO")
+            .env("XDG_DATA_HOME", &home)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    use egui::{Context, Event, RawInput};
+    let ctx = Context::default();
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+    let tick = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(920., 620.))),
+            events,
+            ..Default::default()
+        };
+        app.probes.clear();
+        ctx.run_ui(input, |ui| {
+            workspace(app, ui, false);
+            import_window(app, &ctx);
+        })
+        .textures_delta
+        .clear();
+    };
+    let click = |app: &mut App, key: &str| {
+        for _ in 0..3 {
+            tick(app, vec![]);
+        }
+        let pos = app
+            .probes
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("{key} {:?}", app.probes))
+            .1
+            .center();
+        assert!(pos.y < 620. && pos.y > 0.);
+        tick(app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            tick(
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+    };
+    for (name, url) in [
+        (
+            "Spotify",
+            "https://open.spotify.com/track/0123456789ABCDEFGHIJKL",
+        ),
+        ("Яндекс Музыка", "https://music.yandex.ru/album/2/track/42"),
+    ] {
+        click(&mut app, "import_open");
+        assert!(app.import.open);
+        click(&mut app, name);
+        assert_eq!(app.import.service.unwrap().name(), name);
+        app.import.input = url.into();
+        app.import.meta.title = "Test".into();
+        click(&mut app, "add_link");
+        assert!(!app.import.open);
+    }
+    assert_eq!(app.lib.tracks.len(), 2);
 }

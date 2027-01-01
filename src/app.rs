@@ -9,7 +9,7 @@ use crate::waveform::WaveDrag;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -113,12 +113,12 @@ fn load_image_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<Tex
         .ok()?
         .decode()
         .ok()?;
-    let img = if img.width() > 512 || img.height() > 512 {
-        img.thumbnail(512, 512)
+    let img = if img.width() > 256 || img.height() > 256 {
+        img.thumbnail(256, 256)
     } else {
         img
     };
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ctx.load_texture(
         path.to_string_lossy(),
@@ -150,6 +150,7 @@ pub struct App {
     pub search: String,
     pub toasts: Vec<Toast>,
     pub sc_win: ScDialog,
+    pub import: crate::import::Dialog,
     pub mini: crate::mini::Mini,
     pub last_save: Instant,
     pub wave_drag: WaveDrag,
@@ -170,7 +171,7 @@ pub struct App {
     /// Трей: канал действий меню (показать/выход).
     pub tray: Option<crate::tray::Tray>,
     /// Признак «свернуто в трей» (окно скрыто).
-    pub hidden: bool,
+    hidden: Arc<AtomicBool>,
     pub probes: Vec<(String, egui::Rect)>,
 }
 
@@ -209,7 +210,13 @@ impl App {
         let pending = lib
             .tracks
             .iter()
-            .filter(|t| t.analysis.is_none() && matches!(t.source, TrackSource::Local { .. }))
+            .filter(|t| {
+                t.analysis.is_none()
+                    && matches!(
+                        t.source,
+                        TrackSource::Local { .. } | TrackSource::Service { file: Some(_), .. }
+                    )
+            })
             .map(|t| t.id)
             .collect();
         let mut app = App {
@@ -234,6 +241,7 @@ impl App {
             search: String::new(),
             toasts: vec![],
             sc_win: ScDialog::default(),
+            import: Default::default(),
             mini: Default::default(),
             last_save: Instant::now(),
             wave_drag: WaveDrag::new(),
@@ -247,7 +255,7 @@ impl App {
             save_failed: false,
             art: crate::theme::Art::new(&cc.egui_ctx),
             tray: None,
-            hidden: false,
+            hidden: Arc::new(AtomicBool::new(false)),
 
             uitest: std::env::var("PURPLEPLAY_UI_TEST").ok().map(|dir| UiTest {
                 dir: PathBuf::from(dir),
@@ -273,7 +281,7 @@ impl App {
         // создаём: тестовые копии не должны спорить с настоящим треем и
         // забирать чужой запрос «показать окно».
         if app.uitest.is_none() {
-            crate::tray::spawn_restore_watcher(&cc.egui_ctx);
+            crate::tray::spawn_restore_watcher(&cc.egui_ctx, app.hidden.clone());
             let (rgba, w, h) = crate::gen_tray_icon();
             app.tray = crate::tray::create(&rgba, w, h, &cc.egui_ctx);
         }
@@ -323,7 +331,7 @@ impl App {
                 source,
                 artwork_url: None,
                 artwork: None,
-                analysis: Some(crate::library::Analysis { peaks }),
+                analysis: Some(crate::library::Analysis::new(peaks)),
                 highlight: if i == 0 { Some((12.0, 24.0)) } else { None },
                 volume: None,
                 // у демо-трека №3 — 3 проигрывания подряд (для теста/демо)
@@ -373,38 +381,28 @@ impl App {
         }
     }
 
-    // ---------- Кэш декодированного ----------
-
-    /// Бюджет кэша декодированного звука (~320 МБ сэмплов): типичный трек
-    /// занимает 50–100 МБ, т.е. в памяти держится несколько последних треков
-    /// и повторный запуск не требует нового декодирования.
-    const AUDIO_CACHE_BUDGET: usize = 320 * 1024 * 1024;
-
+    // Только путь и метаданные, без PCM и обложек.
     fn cache_put(&mut self, id: u64, a: Arc<DecodedAudio>) {
         self.cache_tick += 1;
-
         self.audio_cache.insert(id, (a, self.cache_tick));
-        loop {
-            let total: usize = self
-                .audio_cache
-                .values()
-                .map(|(a, _)| a.samples.len() * 4)
-                .sum();
-            if total <= Self::AUDIO_CACHE_BUDGET {
-                break;
-            }
-            // Движок сам удерживает Arc текущего трека. Не выселяем
-            // запрошенный трек до передачи в движок, даже если он велик.
+        if self.audio_cache.len() > 64 {
             let keep = self.play_target.or(self.now_playing);
             let victim = self
                 .audio_cache
                 .iter()
-                .filter(|(k, _)| Some(**k) != keep)
+                .filter(|(k, _)| Some(**k) != keep && **k != id)
                 .min_by_key(|(_, (_, tick))| *tick)
                 .map(|(&k, _)| k);
-            let Some(victim) = victim else { break };
-            self.audio_cache.remove(&victim);
+            if let Some(key) = victim {
+                self.audio_cache.remove(&key);
+            }
         }
+    }
+
+    pub fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.hidden.store(true, Ordering::Relaxed);
+        self.textures.retain(|_, t| t.is_none());
+        crate::tray::hide_window(ctx);
     }
 
     fn save_changes(&mut self) {
@@ -456,8 +454,12 @@ impl App {
         let Some(track) = self.lib.track(id).cloned() else {
             return;
         };
+        self.submit_track(track);
+    }
+
+    fn submit_track(&mut self, track: Track) {
         self.loading.insert(
-            id,
+            track.id,
             LoadInfo {
                 stage: "ожидание".into(),
                 pct: -1.0,
@@ -557,16 +559,29 @@ impl App {
 
     // ---------- Очередь ----------
 
-    pub fn play_from(&mut self, list: Vec<u64>, idx: usize) {
+    pub fn play_from(&mut self, mut list: Vec<u64>, idx: usize) {
+        let selected = list.get(idx).copied();
+        list.retain(|&id| {
+            self.lib
+                .track(id)
+                .is_some_and(|t| t.external_link().is_none())
+        });
         if list.is_empty() {
+            self.toast(
+                "Откройте трек в сервисе или привяжите файл через меню трека",
+                false,
+            );
             return;
         }
         self.fail_streak = 0;
-        let idx = idx.min(list.len() - 1);
+        let idx = list
+            .iter()
+            .position(|&id| Some(id) == selected)
+            .unwrap_or(0);
         self.base_queue = list.clone();
         if self.lib.settings.shuffle {
             // перемешанная очередь начинается с кликнутого трека
-            let mut rest = list.clone();
+            let mut rest = list;
             let first = rest.remove(idx);
             shuffle_vec(&mut rest);
             self.queue = vec![first];
@@ -1158,6 +1173,36 @@ impl App {
     fn drain_msgs(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::Metadata(token, data) => {
+                    if self.import.pending == Some(token) {
+                        self.import.pending = None;
+                        if let Some(mut meta) = data {
+                            if meta.artist.is_empty() {
+                                meta.artist = std::mem::take(&mut self.import.meta.artist);
+                            }
+                            self.import.meta = meta;
+                        } else {
+                            self.import.message =
+                                "Сервис не вернул данные. Введите название вручную.".into();
+                        }
+                    }
+                }
+                Msg::Attached(id, path) => {
+                    if self.loading.contains_key(&id) {
+                        self.toast("Дождитесь загрузки трека", false);
+                        continue;
+                    }
+                    // Сначала проверяем файл в воркере. До успешного декодирования
+                    // исходная ссылка и прежняя привязка остаются в библиотеке.
+                    if let Some(mut track) = self.lib.track(id).cloned() {
+                        if let TrackSource::Service { file, .. } = &mut track.source {
+                            *file = Some(path);
+                            track.analysis = None;
+                            track.artwork = None;
+                            self.submit_track(track);
+                        }
+                    }
+                }
                 Msg::Ready {
                     track,
                     audio,
@@ -1182,8 +1227,27 @@ impl App {
                             }
                         }
                     }
+                    let mut attached = false;
                     if let Some(tt) = self.lib.track_mut(id) {
-                        tt.artwork = track.artwork.or_else(|| tt.artwork.clone());
+                        if matches!(track.source, TrackSource::Service { .. })
+                            && tt.source != track.source
+                        {
+                            tt.source = track.source;
+                            tt.highlight = None;
+                            tt.duration = dur;
+                            tt.artwork = track.artwork;
+                            self.textures.remove(&format!("local-{id}"));
+                            if let Some(e) = self
+                                .engine
+                                .as_mut()
+                                .filter(|e| e.current_track() == Some(id))
+                            {
+                                e.play(id, audio.clone(), (0., dur), 0., e.paused());
+                            }
+                            attached = true;
+                        } else if track.artwork.is_some() {
+                            tt.artwork = track.artwork;
+                        }
                         tt.title = title;
                         tt.artist = artist;
                         if (tt.duration - dur).abs() > 0.5 || tt.duration <= 0.0 {
@@ -1194,6 +1258,9 @@ impl App {
                         }
                     }
                     self.lib.mark_dirty();
+                    if attached {
+                        self.toast("Аудиофайл привязан", false);
+                    }
                     self.cache_put(id, audio);
                     self.loading.remove(&id);
                     if self.play_target == Some(id) {
@@ -1346,7 +1413,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input()
-            || (self.sc_win.open && !self.mini.active)
+            || ((self.sc_win.open || self.import.open) && !self.mini.active)
             || ctx.input(|i| i.modifiers.command || i.modifiers.alt)
         {
             return;
@@ -1391,8 +1458,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_changes();
             if self.tray.is_some() {
-                self.hidden = true;
-                crate::tray::hide_window(&ctx);
+                self.hide_to_tray(&ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
@@ -1401,7 +1467,7 @@ impl eframe::App for App {
         while let Some(action) = self.tray.as_ref().and_then(|tr| tr.pending.try_recv().ok()) {
             match action {
                 crate::tray::TrayAction::Mini => {
-                    self.hidden = false;
+                    self.hidden.store(false, Ordering::Relaxed);
                     self.mini.enter(&ctx);
                 }
                 crate::tray::TrayAction::Quit => {
@@ -1424,17 +1490,30 @@ impl eframe::App for App {
         }
 
         // Конец трека → автопереход.
-        if self.engine.as_ref().map(|e| e.finished()).unwrap_or(false) {
+        if let Some(error) = self.engine.as_ref().and_then(Engine::stream_error) {
+            if let Some(id) = self.now_playing {
+                self.audio_cache.remove(&id);
+            }
+            if let Some(e) = &mut self.engine {
+                e.stop();
+            }
+            self.toast(error, true);
+        } else if self.engine.as_ref().is_some_and(Engine::finished) {
             self.on_track_end();
         }
 
         self.toasts.retain(|t| t.until > Instant::now());
-        let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-
-        if self.mini.active {
+        // Обрабатываем очередь и сохранение даже без видимого окна.
+        let background = self.hidden.load(Ordering::Relaxed)
+            || ctx.input(|i| i.viewport().minimized == Some(true));
+        if background {
+            self.textures.retain(|_, t| t.is_none());
+        } else if self.mini.active {
             crate::mini::show(self, ui);
         } else {
+            let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
             crate::ui::workspace(self, ui, hovered_files);
+            crate::ui::import_window(self, &ctx);
             crate::ui::sc_window(self, &ctx);
             crate::ui::toasts(self, &ctx);
         }
@@ -1451,7 +1530,7 @@ impl eframe::App for App {
             }
         }
         if self.engine.as_ref().is_some_and(|e| !e.paused()) {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(Duration::from_millis(if background { 100 } else { 33 }));
         }
         if !self.loading.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -1614,11 +1693,12 @@ mod tests {
     fn wav_decode_and_peaks() {
         let file = std::env::temp_dir().join(format!("purpleplay-wave-{}.wav", std::process::id()));
         write_demo_wav(&file, 220., 1);
-        let audio = crate::decoder::decode_file(&file).unwrap();
+        let (audio, peaks) = crate::decoder::decode_file(&file, true).unwrap();
         assert_eq!(audio.channels, 1);
         assert_eq!(audio.duration(), 1.);
         assert_eq!(audio.sample_rate, 22050);
-        let peaks = crate::analyze::peaks(&audio.samples, 1, 1200);
+        let peaks = peaks.unwrap();
+        assert_eq!(peaks.len(), 1200);
         assert!(peaks.iter().all(|&v| v > 0.0 && v <= 1.0));
         std::fs::remove_file(file).unwrap();
     }

@@ -1,18 +1,19 @@
 //! Декодирование аудиофайлов в f32 через symphonia (mp3, aac/m4a, flac, ogg/vorbis, wav…).
 
+use crate::analyze::Waveform;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_VORBIS};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia::core::probe::{Hint, ProbeResult};
 
 pub struct DecodedAudio {
-    /// Интерливинг-сэмплы (все каналы подряд).
-    pub samples: Vec<f32>,
+    path: PathBuf,
+    pub frames: usize,
     pub channels: usize,
     pub sample_rate: u32,
     pub title: Option<String>,
@@ -22,15 +23,59 @@ pub struct DecodedAudio {
 
 impl DecodedAudio {
     pub fn duration(&self) -> f32 {
-        if self.sample_rate == 0 || self.channels == 0 {
-            0.0
-        } else {
-            self.samples.len() as f32 / (self.channels * self.sample_rate.max(1) as usize) as f32
+        self.frames as f32 / self.sample_rate as f32
+    }
+
+    /// Читаем только нужный диапазон. Отмена проверяется и при промотке.
+    pub fn stream(
+        &self,
+        range: std::ops::Range<usize>,
+        cancelled: impl Fn() -> bool,
+        mut send: impl FnMut(&[f32]) -> bool,
+    ) -> Result<(), String> {
+        if range.is_empty() {
+            return Ok(());
         }
+        let mut input = open(&self.path)?;
+        let mut cursor = 0;
+        // Оставляем секунду на прогрев декодера (в частности, MP3).
+        let target = range.start.saturating_sub(self.sample_rate as usize);
+        if target > 0 {
+            let track = input.format.default_track().ok_or("нет аудиодорожки")?;
+            // Vorbis при старте с произвольного пакета теряет перекрытие
+            // с предыдущим окном. Для точных границ читаем от начала.
+            if track.codec_params.codec != CODEC_TYPE_VORBIS
+                && track.codec_params.start_ts == 0
+                && track
+                    .codec_params
+                    .time_base
+                    .is_some_and(|tb| tb.numer == 1 && tb.denom == self.sample_rate)
+            {
+                let to = SeekTo::TimeStamp {
+                    ts: target as u64,
+                    track_id: track.id,
+                };
+                match input.format.seek(SeekMode::Accurate, to) {
+                    Ok(pos) if pos.actual_ts <= target as u64 => cursor = pos.actual_ts as usize,
+                    // Некоторые контейнеры не поддерживают seek.
+                    _ => input = open(&self.path)?,
+                }
+            }
+        }
+        packets(&mut input, cancelled, |samples, ch, rate| {
+            if (ch, rate) != (self.channels, self.sample_rate) {
+                return Err("формат файла изменился".into());
+            }
+            let begin = range.start.saturating_sub(cursor);
+            let end = (range.end - cursor).min(samples.len() / ch);
+            cursor += samples.len() / ch;
+            let keep = begin >= end || send(&samples[begin * ch..end * ch]);
+            Ok(keep && cursor < range.end)
+        })
     }
 }
 
-pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
+fn open(path: &Path) -> Result<ProbeResult, String> {
     let src = File::open(path).map_err(|e| format!("не удалось открыть файл: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(src), Default::default());
     let mut hint = Hint::new();
@@ -38,16 +83,22 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
         hint.with_extension(&ext.to_ascii_lowercase());
     }
 
-    let mut probed = symphonia::default::get_probe()
+    symphonia::default::get_probe()
         .format(
             &hint,
             mss,
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
-        .map_err(|e| format!("формат не распознан: {e}"))?;
+        .map_err(|e| format!("формат не распознан: {e}"))
+}
 
-    let mut format = probed.format;
+fn packets(
+    probed: &mut ProbeResult,
+    cancelled: impl Fn() -> bool,
+    mut consume: impl FnMut(&[f32], usize, u32) -> Result<bool, String>,
+) -> Result<(), String> {
+    let format = &mut probed.format;
     let track = format
         .default_track()
         .or_else(|| format.tracks().first())
@@ -59,12 +110,9 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("кодек недоступен: {e}"))?;
 
-    let mut samples: Vec<f32> = Vec::new();
-    let mut channels = 2usize;
-    let mut sample_rate = 44100u32;
-    let mut got_spec = false;
-
-    loop {
+    let mut buffer: Option<SampleBuffer<f32>> = None;
+    let mut spec = None;
+    while !cancelled() {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -75,30 +123,54 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
         }
         match decoder.decode(&packet) {
             Ok(decoded) => {
-                if !got_spec {
-                    let spec = *decoded.spec();
-                    channels = spec.channels.count().max(1);
-                    sample_rate = spec.rate.max(1);
-                    got_spec = true;
-                }
-                let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-
-                if decoded.spec().rate != sample_rate || decoded.spec().channels.count() != channels
+                let current = *decoded.spec();
+                if *spec.get_or_insert(current) != current
+                    || current.rate == 0
+                    || current.channels.count() == 0
                 {
                     return Err("внутри файла меняется формат аудио".into());
                 }
+                let ch = current.channels.count();
+                if buffer
+                    .as_ref()
+                    .is_none_or(|b| b.capacity() < decoded.capacity() * ch)
+                {
+                    buffer = Some(SampleBuffer::new(decoded.capacity() as u64, current));
+                }
+                let sb = buffer.as_mut().unwrap();
                 sb.copy_interleaved_ref(decoded);
-                samples
-                    .try_reserve(sb.len())
-                    .map_err(|_| "недостаточно памяти для трека")?;
-                samples.extend_from_slice(sb.samples());
+                if !sb.is_empty() && !consume(sb.samples(), ch, current.rate)? {
+                    break;
+                }
             }
             Err(SymError::DecodeError(_)) => continue, // битый пакет — пропускаем
             Err(e) => return Err(format!("ошибка декодирования: {e}")),
         }
     }
 
-    if samples.is_empty() {
+    Ok(())
+}
+
+pub fn decode_file(path: &Path, analyze: bool) -> Result<(DecodedAudio, Option<Vec<f32>>), String> {
+    let mut probed = open(path)?;
+    let mut wave = analyze.then(Waveform::default);
+    let (mut frames, mut channels, mut sample_rate) = (0usize, 0, 0);
+    packets(
+        &mut probed,
+        || false,
+        |samples, ch, rate| {
+            channels = ch;
+            sample_rate = rate;
+            frames = frames
+                .checked_add(samples.len() / ch)
+                .ok_or("слишком длинный трек")?;
+            if let Some(w) = &mut wave {
+                w.push(samples, ch);
+            }
+            Ok(true)
+        },
+    )?;
+    if frames == 0 {
         return Err("пустой или неподдерживаемый файл".into());
     }
 
@@ -106,7 +178,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
     let mut title = None;
     let mut artist = None;
     let mut cover = None;
-    let container = format.metadata();
+    let container = probed.format.metadata();
     let external = probed.metadata.get();
     for rev in [
         container.current(),
@@ -146,12 +218,16 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, String> {
         }
     }
 
-    Ok(DecodedAudio {
-        samples,
-        channels,
-        sample_rate,
-        title,
-        artist,
-        cover,
-    })
+    Ok((
+        DecodedAudio {
+            path: path.to_owned(),
+            frames,
+            channels,
+            sample_rate,
+            title,
+            artist,
+            cover,
+        },
+        wave.map(|w| w.finish(1200)),
+    ))
 }

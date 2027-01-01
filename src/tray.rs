@@ -243,13 +243,17 @@ pub fn try_take_single_instance() -> bool {
 ///
 /// Работает независимо от кадров egui, поэтому скрытое в трее окно
 /// восстанавливается, даже если сейчас ничего не проигрывается и UI спит.
-pub fn spawn_restore_watcher(ctx: &egui::Context) {
+pub fn spawn_restore_watcher(
+    ctx: &egui::Context,
+    hidden: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let ctx = ctx.clone();
     let p = show_path();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if p.exists() {
             let _ = std::fs::remove_file(&p);
+            hidden.store(false, std::sync::atomic::Ordering::Relaxed);
             show_window(&ctx);
         }
     });
